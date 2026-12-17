@@ -1,0 +1,24 @@
+# Xiaomi MIX Flip 2 (2505APX7BC), SoC SM8750 ("sun").
+codename = "bixi"
+model = "Xiaomi MIX Flip 2"
+chassis = "handset"
+soc = "sm8750"
+dtb = "qcom/sm8750-xiaomi-bixi.dtb"
+
+[display]
+panel = "xiaomi,bixi-o8-prim"
+resolution = [1224, 2912]
+refresh_hz = [24, 30, 40, 60, 90, 120]
+
+[cover_display]
+panel = "xiaomi,bixi-o8-sec"
+resolution = [1208, 1392]
+refresh_hz = [60, 120]
+
+[touch]
+controller = "synaptics,tcm-spi"
+cover_controller = "goodix,brl-d"
+
+[haptics]
+actuator = "PMIH0108 LRA"
+input_name = "qcom-spmi-haptics"
