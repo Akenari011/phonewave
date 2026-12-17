@@ -57,14 +57,14 @@ Audited from the live device survey (`/tmp/bixi-survey/share/fw_lists/` and `/pr
 | `/odm/firmware/` | `cs35l43-dsp1-spk-prot.wmfw`, `{B,TF,TB}-cs35l43-dsp1-spk-prot.bin` (and `-delta-{handset,music,voice}{,-fold}-spk-prot.bin` variants); `gen80000_zap.mbn`, `vpu35_4v.mbn`, `vpu30_2v.mbn`, `evass.{mdt,mbn,b00..b19}`, `CAMERA_ICP*`; `goodix_firmware_bixi.bin`, `goodix_cfg_group_bixi.bin`, `o8/synaptics_spi_bixi.img` |
 | `/vendor/etc/` | `wifi/peach_v2/WCNSS_qcom_cfg.ini`, `wifi/peach/WCNSS_qcom_cfg.ini`, `sensors/sns_reg_config`, `sensors/config/chre_dynamic_sensors.json`, `acdbdata/sun_mtp/MTP_acdb_cal.acdb`, `audio/sku_sun/` |
 
-Partitions present in `/proc/mounts` that were **not** included in `fw_lists`:
-- `modemfirmware_a/b` -> `/vendor/modem_firmware` (modem ELF segments)
-- `bluetooth_a/b` -> `/vendor/bt_firmware` (WCN7860 Bluetooth firmware)
-- `persist` (`/dev/block/sdf7`) -> `/mnt/vendor/persist`, and `/odm/etc/`
+Additional locations audited via live survey (`extra_fw_and_sensors.txt`):
+- `/vendor/bt_firmware/image/` (`bluetooth_a/b`): `brhbtfw{10,20}.{tlv,mbn,ver}`, `brhbtnv{10,20}.*`, `brhperifw*`, `gngbtfw{10,20}.*`, `gngbtnv{10,20}.*`, `gnguwbfw*`
+- `/vendor/modem_firmware/image/` (`modemfirmware_a/b`): `modem.mdt` + `.b00`..`.b42`, `modem_dtb.mdt` + `.b00`..`.b02`, `modemr.jsn`, `modemuo.jsn`, `qdsp6m.qdb`, `modem_pr/mcfg/` & `modem_pr/so/`
+- `/odm/etc/`: `acdbdata/Mi/Mi_acdb_cal.acdb`, `audio/sku_sun/mixer_paths_sun_mtp.xml`, `audio/audio_module_config_primary.xml`, `sensors/config/{sns_flip_status,sns_oem_hinge_angle,sm8750_default_sensors,sns_ccd_v6_0_sensors}.json`
+- `/mnt/vendor/persist/`: `audio/crus_calr.bin` & `audio/crus_calr.txt` (CS35L43 speaker factory calibration), plus sensor calibration/registry (`sm8750_ak991x_1.json.ak0991x_soft_hall_0*`, `sm8750_lsm6dsv_0*`, `sm8750_lsm6dso_1*`, `sns_oem_hinge_angle*`, `sns_flip_status*`)
 
-## Pending Live-Device Extraction & Verification
+## Pending Bring-up & Verification (once PC + slot A testing are available)
 
-1. **Speaker factory calibration**: no calibration blob (such as `crus_calr.bin`) appears in any of the four `fw_lists` dumps. Inspect `/mnt/vendor/persist` (`/dev/block/sdf7`) and `/odm/etc/` on the live device to confirm the exact CS35L43 calibration path and payload layout for `B` (`0x28`), `TF` (`0x29`), and `TB` (`0x2a`).
-2. **Additional partition dumps**: extract `/vendor/bt_firmware` (`bluetooth_a/b`), `/vendor/modem_firmware` (`modemfirmware_a/b`), and any `/odm/etc/sensors/config/` files to complete `boot/tail/stock-firmware.conf` and `.sha256`.
-3. **Audio hardware & UCM2 bring-up**: compile `audio/Xiaomi-MIX-Flip-2.m4` with `m4` + `alsatplg`, add `sound` / `q6apmbedai` / `cirrus,cs35l43` nodes to `sm8750-xiaomi-bixi.dts`, verify TDM slot assignment and framing (`TDM_NSLOTS=4` vs `8`, sync mode/invert/delay) for `B`/`TF`/`TB`, and verify whether `wcd939x` (`qcom,wcd-disabled = <1>` in stock FDT) routes USB-C analog headsets or mics.
-4. **Lid / Hall sensor policy**: confirm how the clamshell hall switch reports lid state in mainline Linux and wire Denial/display policy accordingly.
+1. **Firmware packaging (`boot/tail/stock-firmware.conf` & `.sha256`)**: populate hashes and extraction rules from the device's private firmware vault (never commit proprietary blobs or per-unit `persist/audio/crus_calr.*` to git).
+2. **Audio topology & UCM2**: compile `audio/Xiaomi-MIX-Flip-2.m4` with `m4` + `alsatplg` on a Linux host, add `Qualcomm/sm8750/Xiaomi-MIX-Flip-2/HiFi.conf`, and verify TDM slot framing (`TDM_NSLOTS=4` vs `8`) and CS35L43 calibration loading on hardware.
+3. **ADSP SSC hinge/lid bridge**: stock Android detects folding via ADSP sensor fusion (`lsm6dsv` + `lsm6dso` + `ak0991x_soft_hall_0` -> `oem_hinge_angle` / `sns_flip_status`) rather than an AP GPIO; integrate `libssc` / sensor-to-`SW_LID` forwarding alongside Denial's `output_policy.rs` dual-DSI switcher.
