@@ -26,3 +26,45 @@ bootloader's device tree via `ARM64_FDT_HANDOFF`.
 - **Wi-Fi / BT**: WCN7860 (`peach_v2`, PCI `17cb:110e`)
 - **Haptics**: `qcom-spmi-haptics` (`pmih0108`)
 - **Battery**: Dual `bq27z561` (3900 + 1265 mAh)
+
+## Boot & Shared Userspace Architecture (vs. `pudding`)
+
+`pudding` was brought up before Phonewave extracted shared early-boot and rootfs scaffolding, so it still carries device-local `boot/package.py`, `pudding-usb` (`pudding-usb.service`, `10-pudding-usb.network`), and `pudding-denial.service`. On current Phonewave (`image/` and `phonewave-system`), those responsibilities are shared across devices:
+
+- `image/initramfs/init` (`image/init-boot`) brings up USB ECM+ACM gadget networking (`usb0` at `10.77.71.2/30`) during early boot.
+- `phonewave-system` ships `denial.service`, `10-phone-usb.network`, `70-phone-usb.conf`, `51-phone-audio.conf`, `70-phone-power-key.conf`, and `70-phone-lid.conf`.
+- `hapticd` ships a generic `70-hapticd-builtin.rules`.
+- `image/boot-tail` builds the kernel-coupled tail from `boot/tail/` (`phone.conf`, `stock-firmware.conf`, `stock-firmware.sha256`, device firmware, and kernel-side units).
+
+Therefore, `bixi` does **not** duplicate `boot/package.py`, `pudding-usb`, or `pudding-denial.service`; once a kernel release and vault inputs exist, `bixi` will adopt `boot/build-boot.sh` + `boot/tail/` like `erhai`.
+
+## Userspace Configuration Skeleton
+
+- `rootfs/usr/lib/udev/rules.d/70-bixi-touchscreen.rules`: binds the inner panel (`DSI-1`, 1224x2912) to mainline `synaptics_tcm_spi.c` (`"synaptics_tcm_touch"`) and the cover panel (`DSI-2`, 1208x1392) to mainline `goodix_berlin_core.c` (`"Goodix Berlin Capacitive TouchScreen"`, vs. stock Android `"goodix_ts"` and legacy `goodix.c` `"Goodix Capacitive TouchScreen"`).
+- `rootfs/usr/lib/udev/rules.d/70-hapticd-qcom-spmi-haptics.rules`: explicit `hapticd` rule matching mainline `qcom-spmi-haptics.c` (`"qcom-spmi-haptics"`, vs. stock Android `"qcom-hv-haptics"`).
+- `rootfs/usr/lib/systemd/logind.conf.d/bixi.conf`: lexicographically overrides `phonewave-system`'s `70-phone-lid.conf` (`'b' > '7'`) with `HandleLidSwitch=ignore`, `HandleLidSwitchExternalPower=ignore`, and `HandleLidSwitchDocked=ignore`, plus `HandlePowerKey=ignore` and `HandlePowerKeyLongPress=ignore`. Stock Android `lid_capture.txt` currently exposes no `SW_LID` input device.
+- `rootfs/etc/wireplumber/wireplumber.conf.d/51-bixi-audio.conf`: enables `api.alsa.soft-mixer = true` and sets `device.description = "Xiaomi MIX Flip 2"` for `alsa_card.platform-sound` and `alsa_card.Xiaomi-MIX-Flip-2`.
+- `audio/Xiaomi-MIX-Flip-2.m4`: AudioReach topology skeleton (`MM1` <- `TX_CODEC_DMA_TX_3`, `MM2` -> `SECONDARY_TDM_RX_0` for 3x CS35L43, `MM3` -> `RX_CODEC_DMA_RX_0`, `MM4` <- `VA_CODEC_DMA_TX_0`; capped stream gain `VOL_CTRL_MAX=8192`; defaults to 4-slot 32-bit TDM `0x0f` on lane 1 `gpio124` per FDT `qcom,tdm-max-slots = <4>`, with `-D TDM_NSLOTS=8 -D TDM_SLOT_MASK=0xff` option). Not yet compiled to `.bin` in this workspace because `m4` and `alsatplg` are not installed in the container.
+
+## Verified Stock Firmware Inventory
+
+Audited from the live device survey (`/tmp/bixi-survey/share/fw_lists/` and `/proc/mounts`):
+
+| Location / Partition | Verified Files |
+|---|---|
+| `/vendor/firmware_mnt/image/` (`modem_a/b`) | `adsp.mdt`, `adsp.b00`..`adsp.b56` (no `b27`/`b55`), `adsp_dtb.mdt`, `adsp_dtb.b00`..`b02`, `adspr.jsn`, `adsps.jsn`, `adspua.jsn`; `cdsp.mdt`, `cdsp.b00`..`cdsp.b15` (no `b14`), `cdsp_dtb.mdt`, `cdsp_dtb.b00`..`b02`, `cdspr.jsn`; `soccp.mbn`; `ipa_fws.mdt`, `ipa_fws.b00`..`b04`, `fw_ipa_gsi_5.5_p.elf`; `peach/` WLAN (`amss.bin`, `amss20.bin`, `aux_ucode*.elf`, `phy_ucode*.elf`, `bdwlan.elf`, `bdwlan.e01`..`.e40`, `bd_o8.elf`, `bd_o8gl.elf`, `regdb.bin`, `regdb_xiaomi.bin`, `Data.msc`, `Data20.msc`, `qdss_trace_config_v*.cfg`) |
+| `/vendor/firmware/` | `gen80000_aqe.fw`, `gen80000_gmu.bin`, `gen80000_sqe.fw`; `wlan/qca_cld/peach_v2/{WCNSS_qcom_cfg.ini,wlan_mac.bin}` symlinks |
+| `/odm/firmware/` | `cs35l43-dsp1-spk-prot.wmfw`, `{B,TF,TB}-cs35l43-dsp1-spk-prot.bin` (and `-delta-{handset,music,voice}{,-fold}-spk-prot.bin` variants); `gen80000_zap.mbn`, `vpu35_4v.mbn`, `vpu30_2v.mbn`, `evass.{mdt,mbn,b00..b19}`, `CAMERA_ICP*`; `goodix_firmware_bixi.bin`, `goodix_cfg_group_bixi.bin`, `o8/synaptics_spi_bixi.img` |
+| `/vendor/etc/` | `wifi/peach_v2/WCNSS_qcom_cfg.ini`, `wifi/peach/WCNSS_qcom_cfg.ini`, `sensors/sns_reg_config`, `sensors/config/chre_dynamic_sensors.json`, `acdbdata/sun_mtp/MTP_acdb_cal.acdb`, `audio/sku_sun/` |
+
+Partitions present in `/proc/mounts` that were **not** included in `fw_lists`:
+- `modemfirmware_a/b` -> `/vendor/modem_firmware` (modem ELF segments)
+- `bluetooth_a/b` -> `/vendor/bt_firmware` (WCN7860 Bluetooth firmware)
+- `persist` (`/dev/block/sdf7`) -> `/mnt/vendor/persist`, and `/odm/etc/`
+
+## Pending Live-Device Extraction & Verification
+
+1. **Speaker factory calibration**: no calibration blob (such as `crus_calr.bin`) appears in any of the four `fw_lists` dumps. Inspect `/mnt/vendor/persist` (`/dev/block/sdf7`) and `/odm/etc/` on the live device to confirm the exact CS35L43 calibration path and payload layout for `B` (`0x28`), `TF` (`0x29`), and `TB` (`0x2a`).
+2. **Additional partition dumps**: extract `/vendor/bt_firmware` (`bluetooth_a/b`), `/vendor/modem_firmware` (`modemfirmware_a/b`), and any `/odm/etc/sensors/config/` files to complete `boot/tail/stock-firmware.conf` and `.sha256`.
+3. **Audio hardware & UCM2 bring-up**: compile `audio/Xiaomi-MIX-Flip-2.m4` with `m4` + `alsatplg`, add `sound` / `q6apmbedai` / `cirrus,cs35l43` nodes to `sm8750-xiaomi-bixi.dts`, verify TDM slot assignment and framing (`TDM_NSLOTS=4` vs `8`, sync mode/invert/delay) for `B`/`TF`/`TB`, and verify whether `wcd939x` (`qcom,wcd-disabled = <1>` in stock FDT) routes USB-C analog headsets or mics.
+4. **Lid / Hall sensor policy**: confirm how the clamshell hall switch reports lid state in mainline Linux and wire Denial/display policy accordingly.
