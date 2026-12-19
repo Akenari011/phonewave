@@ -105,7 +105,7 @@ rescue() {
 	ip address add 10.77.71.2/30 dev "$ifname"
 	ip link set "$ifname" up
 	mkdir -p /etc/dropbear
-	dropbearmulti dropbear -R -E -p 10.77.71.2:22 -P /run/dropbear.pid
+	dropbearmulti dropbear -R -p 10.77.71.2:22 -P /run/dropbear.pid
 	mark "rescue SSH on $ifname at 10.77.71.2 (rc=$?)"
 	mount -t devpts -o mode=0620,ptmxmode=0666 devpts /dev/pts
 	mount -t pstore pstore /sys/fs/pstore 2>/dev/null
