@@ -2,6 +2,7 @@
 Description=Sensor service
 # Where USF's factory calibration is, on a phone that has it.
 After=dbus.service run-persist.mount
+After=systemd-modules-load.service
 
 [Service]
 Type=dbus
@@ -24,6 +25,9 @@ ProtectKernelLogs=yes
 # /dev would not show.
 DevicePolicy=closed
 DeviceAllow=char-rpmsg_char rw
+# The clamshell lid bridge publishes SW_LID through /dev/uinput, a misc
+# character device. Allow creating the node when devtmpfs/udev missed it.
+DeviceAllow=char-misc rw m
 RestrictAddressFamilies=AF_UNIX AF_QIPCRTR
 RestrictSUIDSGID=yes
 LockPersonality=yes

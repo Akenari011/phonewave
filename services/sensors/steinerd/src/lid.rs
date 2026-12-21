@@ -7,9 +7,11 @@
 //! open at >= 90 deg.
 
 use std::fs::{File, OpenOptions};
+use std::ffi::CString;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -89,6 +91,7 @@ impl LidFilter {
 }
 
 fn open_uinput() -> io::Result<File> {
+    let _ = ensure_uinput_node();
     let open = || {
         OpenOptions::new()
             .write(true)
@@ -104,6 +107,36 @@ fn open_uinput() -> io::Result<File> {
         }
         Err(error) => Err(error),
     }
+}
+
+/// devtmpfs/udev can miss the uinput node when the module is loaded late;
+/// create it from the kernel's misc device numbers if needed.
+fn ensure_uinput_node() -> io::Result<()> {
+    if Path::new(UINPUT_DEV).exists() {
+        return Ok(());
+    }
+    let dev = std::fs::read_to_string("/sys/class/misc/uinput/dev")?;
+    let (major, minor) = dev
+        .trim()
+        .split_once(':')
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad uinput dev"))?;
+    let major: u32 = major
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad uinput major"))?;
+    let minor: u32 = minor
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad uinput minor"))?;
+    let path = CString::new(UINPUT_DEV).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad path"))?;
+    // SAFETY: path is a valid NUL-terminated string.
+    let r = unsafe { libc::mknod(path.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(major, minor)) };
+    if r < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    eprintln!("steinerd: created /dev/uinput {major}:{minor}");
+    Ok(())
 }
 
 fn ioctl(fd: libc::c_int, request: libc::c_ulong, arg: libc::c_ulong) -> io::Result<()> {
@@ -236,6 +269,7 @@ pub fn spawn() {
                 if let Err(e) = emit_lid(&file, false) {
                     eprintln!("steinerd: lid initial uinput event: {e}");
                 }
+                eprintln!("steinerd: lid uinput ready");
                 let mut filter = LidFilter::default();
                 loop {
                     if let Err(e) = bridge(&file, &mut filter).await {
