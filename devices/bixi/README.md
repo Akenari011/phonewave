@@ -26,6 +26,7 @@ bootloader's device tree via `ARM64_FDT_HANDOFF`.
 - **Wi-Fi / BT**: WCN7860 (`peach_v2`, PCI `17cb:110e`)
 - **Haptics**: `qcom-spmi-haptics` (`pmih0108`)
 - **Battery**: Dual `bq27z561` (3900 + 1265 mAh)
+- **Fingerprint**: Goodix GF3626 (Milan) side capacitive on the power key, on QTEE (TA `gfbixi` from stock modem; see Fingerprint)
 
 ## Boot & Shared Userspace Architecture (vs. `pudding`)
 
