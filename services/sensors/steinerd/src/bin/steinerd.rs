@@ -19,6 +19,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
+    steinerd::lid::spawn();
     let signals = Signals::new([Signal::Term, Signal::Int]).map_err(|e| format!("signals: {e}"))?;
     let (commands_tx, commands) = async_channel::unbounded();
     let ex = LocalExecutor::new();

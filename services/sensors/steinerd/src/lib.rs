@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod frame;
 pub mod fusion;
 pub mod iio;
+pub mod lid;
 pub mod orientation;
 pub mod pb;
 pub mod qmi;
