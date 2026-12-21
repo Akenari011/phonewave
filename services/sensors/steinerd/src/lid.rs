@@ -1,4 +1,4 @@
-//! Bixi clamshell lid bridge: ADSP `hinge_angle` -> uinput `SW_LID`.
+//! Bixi clamshell lid bridge: ADSP `hinge_angle` (or `flip_status`) -> uinput `SW_LID`.
 //!
 //! The MIX Flip 2 has no AP GPIO or stock `SW_LID` input for its hinge. The
 //! ADSP Sensor Core fuses the IMUs and soft hall into `hinge_angle` (0 deg
@@ -13,7 +13,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use futures_lite::future;
@@ -56,6 +56,29 @@ struct InputEvent {
     kind: u16,
     code: u16,
     value: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LidSensor {
+    HingeAngle,
+    FlipStatus,
+}
+
+impl LidSensor {
+    fn name(self) -> &'static str {
+        match self {
+            Self::HingeAngle => "hinge_angle",
+            Self::FlipStatus => "flip_status",
+        }
+    }
+
+    fn angle_index(self) -> usize {
+        match self {
+            Self::HingeAngle => 0,
+            // flip_status packs [status, angle, ...]
+            Self::FlipStatus => 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,30 +216,101 @@ fn emit_lid(file: &File, closed: bool) -> io::Result<()> {
     write_event(file, 0x00, SYN_REPORT, 0)
 }
 
-fn parse_angle(event: &ssc::Event) -> Option<f32> {
+fn parse_angle(event: &ssc::Event, sensor: LidSensor) -> Option<f32> {
     if event.msg_id != msg::MEASUREMENT {
         return None;
     }
     let value = pb::field(&event.payload, 1)?;
-    let Value::Bytes(bytes) = value else {
-        return value.floats().first().copied();
+    let floats = match value {
+        Value::Bytes(bytes) => Value::Bytes(bytes).floats(),
+        other => other.floats(),
     };
-    Value::Bytes(bytes).floats().first().copied()
+    floats.get(sensor.angle_index()).copied()
 }
 
-async fn bridge(file: &File, filter: &mut LidFilter) -> Result<(), String> {
+fn diagnose() {
+    eprintln!("steinerd: lid diag: start");
+    for path in [
+        "/run/hexagonrpcd/odm/sensors/config/sns_oem_hinge_angle.json",
+        "/run/hexagonrpcd/odm/sensors/config/sns_flip_status.json",
+        "/run/hexagonrpcd/sensors/config/sns_oem_hinge_angle.json",
+        "/run/hexagonrpcd/sensors/config/sns_flip_status.json",
+        "/run/hexagonrpcd/sensors/registry/registry",
+    ] {
+        eprintln!("steinerd: lid diag: path {path} exists={}", Path::new(path).exists());
+    }
+    for dir in [
+        "/run/hexagonrpcd",
+        "/run/hexagonrpcd/odm/sensors/config",
+        "/run/hexagonrpcd/sensors/config",
+    ] {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => {
+                let mut names: Vec<String> = entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                eprintln!("steinerd: lid diag: dir {dir} entries={names:?}");
+            }
+            Err(e) => eprintln!("steinerd: lid diag: dir {dir} error={e}"),
+        }
+    }
+    match Command::new("/usr/bin/steinerctl").arg("list").output() {
+        Ok(output) => {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                eprintln!("steinerd: lid diag: steinerctl {line}");
+            }
+            for line in String::from_utf8_lossy(&output.stderr).lines() {
+                eprintln!("steinerd: lid diag: steinerctl stderr {line}");
+            }
+            eprintln!("steinerd: lid diag: steinerctl status={}", output.status);
+        }
+        Err(e) => eprintln!("steinerd: lid diag: steinerctl spawn failed: {e}"),
+    }
+    eprintln!("steinerd: lid diag: end");
+}
+
+async fn bridge(
+    file: &File,
+    filter: &mut LidFilter,
+    last_diag: &mut Option<Instant>,
+) -> Result<(), String> {
     let core = Core::connect(Duration::from_secs(5))
         .await
         .map_err(|e| format!("connect: {e}"))?;
-    let uids = core
+    let mut sensor = LidSensor::HingeAngle;
+    let mut uids = core
         .suids("hinge_angle")
         .await
         .map_err(|e| format!("lookup hinge_angle: {e}"))?;
-    let uid = *uids.first().ok_or("no hinge_angle sensor")?;
+    if uids.is_empty() {
+        match core.suids("flip_status").await {
+            Ok(flip) if !flip.is_empty() => {
+                sensor = LidSensor::FlipStatus;
+                uids = flip;
+            }
+            Ok(_) => {
+                if last_diag.as_ref().is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                    diagnose();
+                    *last_diag = Some(Instant::now());
+                }
+                return Err("no hinge_angle or flip_status sensor".into());
+            }
+            Err(e) => {
+                if last_diag.as_ref().is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                    diagnose();
+                    *last_diag = Some(Instant::now());
+                }
+                return Err(format!("lookup hinge_angle: no sensor; lookup flip_status: {e}"));
+            }
+        }
+    }
+    let uid = uids[0];
     core.enable(uid, None)
         .await
-        .map_err(|e| format!("enable hinge_angle: {e}"))?;
-    eprintln!("steinerd: lid bridge enabled hinge_angle uid={uid}");
+        .map_err(|e| format!("enable {}: {e}", sensor.name()))?;
+    eprintln!("steinerd: lid bridge enabled {} uid={uid}", sensor.name());
     loop {
         let batch = future::or(
             async { Some(core.events().await) },
@@ -235,7 +329,7 @@ async fn bridge(file: &File, filter: &mut LidFilter) -> Result<(), String> {
             if event.uid != uid {
                 continue;
             }
-            let Some(angle) = parse_angle(&event) else {
+            let Some(angle) = parse_angle(&event, sensor) else {
                 continue;
             };
             if let Some(state) = filter.update(angle) {
@@ -271,8 +365,9 @@ pub fn spawn() {
                 }
                 eprintln!("steinerd: lid uinput ready");
                 let mut filter = LidFilter::default();
+                let mut last_diag = None;
                 loop {
-                    if let Err(e) = bridge(&file, &mut filter).await {
+                    if let Err(e) = bridge(&file, &mut filter, &mut last_diag).await {
                         eprintln!("steinerd: lid bridge: {e}");
                     }
                     Timer::after(Duration::from_secs(2)).await;
