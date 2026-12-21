@@ -73,10 +73,12 @@ sensor takes no rate, and the AoC runs a slower rate than a sensor's
 slowest at its slowest: `steinerctl raw pressure`, `steinerctl raw accel
 25`.
 
-The barometer, step counter, pickup, double twist and significant motion
-come from USF only; on a Qualcomm phone their `Has` properties stay false.
-The barometer's slowest rate is once every 10 s, so steinerd runs it once a
-second. USF's step counter counts from zero each time it starts and reports
+The barometer comes from the sensor core too where the phone has one: a
+standard sensor event in hPa, claimed as `pressure`. The step counter,
+pickup, double twist and significant motion come from USF only; on a
+Qualcomm phone their `Has` properties stay false. The USF barometer's
+slowest rate is once every 10 s, so steinerd runs it once a second there.
+USF's step counter counts from zero each time it starts and reports
 after about ten steps; steinerd adds its counts up into `Steps`. Of the
 AoC's two pickup sensors steinerd takes "Quick Pickup", which fires as the
 phone leaves the table; "Device Pickup" came seconds late. The three event
@@ -151,11 +153,45 @@ RedMagic down with it. `steinerctl raw` refuses to.
 steinerctl status
 steinerctl watch orientation light compass
 steinerctl watch steps pickup double-twist
-steinerctl list accel proximity ambient_light
+steinerctl list accel proximity ambient_light pressure
+steinerctl list hinge_angle flip_status
 steinerctl raw accel 30
 ```
 
 `list` and `raw` talk to the sensor core directly, without the daemon.
+
+## Clamshell lid bridge
+
+On a clamshell whose hinge has no AP GPIO, such as the Xiaomi MIX Flip 2
+(`bixi`), a second task in steinerd reads the core's `hinge_angle` (or
+`flip_status` where the core has no `hinge_angle`) and publishes `SW_LID`
+through `/dev/uinput` with the hysteresis measured on the stock phone: the
+lid closes at 5 degrees or less and opens at 90 degrees or more. The journal
+logs each switch (`steinerd: lid closed angle=...`, `lid open angle=...`),
+and Denial's dual-display policy follows it. `steinerctl list hinge_angle
+flip_status` shows which sensor the core offers; both are on-change sensors,
+so `steinerctl raw hinge_angle` only prints while the hinge moves.
+
+## Verification
+
+`steinerctl status` says which sensors steinerd has (`HasOrientation`,
+`HasAccel`, `HasGyro`, `HasCompass`, `HasLight`, `HasProximity`,
+`HasPressure`), and `steinerctl list` what the core offers. `watch` claims
+sensors for the caller and prints every property change; `raw` streams one
+sensor straight from the core. Both `watch` and `raw` on an on-change sensor
+print nothing until the value changes, so cover the top of the screen (light
+and proximity) or move the hinge during the capture. Never pass a rate to an
+on-change `raw` sensor; `steinerctl` refuses to.
+
+On bixi, `scripts/bixi-sensor-check.sh` runs all of this once at boot as
+`bixi-sensor-check.service`: it waits for the core and steinerd, writes the
+full report (status, list, the staged `/run/hexagonrpcd` files, raw accel and
+pressure, a 20-second live capture, the services' journal) to
+`/var/log/bixi-sensor-check.txt`, and prints a PASS/FAIL summary to the
+journal. `packaging/bixi-sensor-check.service` is its unit and
+`scripts/install-bixi-sensor-check.sh` installs both into the Denial rootfs
+from HyperOS slot B. Run it by hand in Denial with
+`sh /usr/local/bin/bixi-sensor-check.sh`.
 
 ## License
 

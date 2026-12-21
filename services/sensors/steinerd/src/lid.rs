@@ -6,8 +6,8 @@
 //! asymmetric hysteresis measured on the stock hardware: close at <= 5 deg,
 //! open at >= 90 deg.
 
-use std::fs::{File, OpenOptions};
 use std::ffi::CString;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -149,9 +149,16 @@ fn ensure_uinput_node() -> io::Result<()> {
     let minor: u32 = minor
         .parse()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad uinput minor"))?;
-    let path = CString::new(UINPUT_DEV).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad path"))?;
+    let path = CString::new(UINPUT_DEV)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad path"))?;
     // SAFETY: path is a valid NUL-terminated string.
-    let r = unsafe { libc::mknod(path.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(major, minor)) };
+    let r = unsafe {
+        libc::mknod(
+            path.as_ptr(),
+            libc::S_IFCHR | 0o600,
+            libc::makedev(major, minor),
+        )
+    };
     if r < 0 {
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::AlreadyExists {
@@ -165,7 +172,11 @@ fn ensure_uinput_node() -> io::Result<()> {
 fn ioctl(fd: libc::c_int, request: libc::c_ulong, arg: libc::c_ulong) -> io::Result<()> {
     // SAFETY: the request and argument are the documented uinput ioctls.
     let r = unsafe { libc::ioctl(fd, request, arg) };
-    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    if r < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 fn create_uinput() -> io::Result<File> {
@@ -192,20 +203,29 @@ fn create_uinput() -> io::Result<File> {
 
 fn write_event(file: &File, kind: u16, code: u16, value: i32) -> io::Result<()> {
     let event = InputEvent {
-        time: libc::timeval { tv_sec: 0, tv_usec: 0 },
+        time: libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        },
         kind,
         code,
         value,
     };
     // SAFETY: event is a plain old data struct of the expected size.
     let bytes = unsafe {
-        std::slice::from_raw_parts((&raw const event) as *const u8, std::mem::size_of::<InputEvent>())
+        std::slice::from_raw_parts(
+            (&raw const event) as *const u8,
+            std::mem::size_of::<InputEvent>(),
+        )
     };
     let n = unsafe { libc::write(file.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
     if n < 0 {
         Err(io::Error::last_os_error())
     } else if n as usize != bytes.len() {
-        Err(io::Error::new(io::ErrorKind::WriteZero, "short uinput write"))
+        Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "short uinput write",
+        ))
     } else {
         Ok(())
     }
@@ -237,7 +257,10 @@ fn diagnose() {
         "/run/hexagonrpcd/sensors/config/sns_flip_status.json",
         "/run/hexagonrpcd/sensors/registry/registry",
     ] {
-        eprintln!("steinerd: lid diag: path {path} exists={}", Path::new(path).exists());
+        eprintln!(
+            "steinerd: lid diag: path {path} exists={}",
+            Path::new(path).exists()
+        );
     }
     for dir in [
         "/run/hexagonrpcd",
@@ -291,18 +314,26 @@ async fn bridge(
                 uids = flip;
             }
             Ok(_) => {
-                if last_diag.as_ref().is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                if last_diag
+                    .as_ref()
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+                {
                     diagnose();
                     *last_diag = Some(Instant::now());
                 }
                 return Err("no hinge_angle or flip_status sensor".into());
             }
             Err(e) => {
-                if last_diag.as_ref().is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                if last_diag
+                    .as_ref()
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+                {
                     diagnose();
                     *last_diag = Some(Instant::now());
                 }
-                return Err(format!("lookup hinge_angle: no sensor; lookup flip_status: {e}"));
+                return Err(format!(
+                    "lookup hinge_angle: no sensor; lookup flip_status: {e}"
+                ));
             }
         }
     }
@@ -312,13 +343,10 @@ async fn bridge(
         .map_err(|e| format!("enable {}: {e}", sensor.name()))?;
     eprintln!("steinerd: lid bridge enabled {} uid={uid}", sensor.name());
     loop {
-        let batch = future::or(
-            async { Some(core.events().await) },
-            async {
-                Timer::after(Duration::from_secs(5)).await;
-                None
-            },
-        )
+        let batch = future::or(async { Some(core.events().await) }, async {
+            Timer::after(Duration::from_secs(5)).await;
+            None
+        })
         .await;
         let events = match batch {
             Some(Ok(events)) => events,

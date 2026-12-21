@@ -114,11 +114,17 @@ impl AttrValue {
                     .filter_map(|(_, e)| AttrValue::decode(e.as_bytes()?))
                     .collect(),
             ),
-            2 => AttrValue::Str(
-                v.as_str()?
-                    .trim_matches(|c: char| c == '\0' || c.is_whitespace())
-                    .to_owned(),
-            ),
+            2 => {
+                // Some sensor cores send a fixed-size buffer with the string's
+                // NUL and whatever followed it in the buffer: bixi's ADSP
+                // reports the proximity vendor as "XiaoMi(V1.6)\0\x1a!" and
+                // the hinge's as "XiaoMi(V3.2)\0le". The string ends at the
+                // first NUL, and bytes past it are not ours to keep.
+                let bytes = v.as_bytes()?;
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                let text = String::from_utf8_lossy(&bytes[..end]);
+                AttrValue::Str(text.trim().to_owned())
+            }
             3 => AttrValue::Float(v.as_f32()?),
             4 => AttrValue::Int(v.as_u64()? as i64),
             5 => AttrValue::Bool(v.as_u64()? != 0),
@@ -468,5 +474,37 @@ mod tests {
         assert_eq!(attrs.str(attr::NAME), Some("lsm6dso"));
         assert!(attrs.on_change());
         assert_eq!(attrs.rates(), [50.0, 100.0]);
+    }
+
+    #[test]
+    fn attribute_strings_end_at_the_first_nul() {
+        // Bixi's ADSP sends the vendor in a fixed-size buffer, NUL and the
+        // previous contents after it included.
+        let value = |v: Writer| Writer::new().message(1, v);
+        let attr = |id: u64, values: Writer| Writer::new().varint(1, id).message(2, values);
+        let buf = Writer::new()
+            .message(
+                1,
+                attr(1, value(Writer::new().bytes(2, b"XiaoMi(V1.6)\0\x1a!"))),
+            )
+            .message(1, attr(0, value(Writer::new().bytes(2, b"proximity"))))
+            .message(
+                1,
+                attr(1, value(Writer::new().bytes(2, b"XiaoMi(V3.2)\0le"))),
+            )
+            .finish();
+        let attrs = Attributes::decode(&buf);
+        assert_eq!(attrs.str(attr::VENDOR), Some("XiaoMi(V1.6)"));
+        assert_eq!(attrs.str(attr::NAME), Some("proximity"));
+        // The same buffer with a different stale tail, e.g. hinge_angle.
+        let hinge = Attributes::decode(
+            &Writer::new()
+                .message(
+                    1,
+                    attr(1, value(Writer::new().bytes(2, b"XiaoMi(V3.2)\0le"))),
+                )
+                .finish(),
+        );
+        assert_eq!(hinge.str(attr::VENDOR), Some("XiaoMi(V3.2)"));
     }
 }

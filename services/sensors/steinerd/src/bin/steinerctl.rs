@@ -46,6 +46,8 @@ const TYPES: &[&str] = &[
     "game_rv",
     "pressure",
     "hall",
+    "hinge_angle",
+    "flip_status",
     "significant_motion",
     "step_detect",
 ];

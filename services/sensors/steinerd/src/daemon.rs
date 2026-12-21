@@ -43,8 +43,9 @@ enum Source {
     /// channels.
     WiseRgb,
     Proximity,
-    // USF only, for now.
+    /// The barometer, in hPa, a standard sensor event on the core too.
     Pressure,
+    // USF only, for now.
     StepCounter,
     Pickup,
     DoubleTwist,
@@ -73,11 +74,7 @@ impl Source {
     fn ssc(self) -> bool {
         !matches!(
             self,
-            Source::Pressure
-                | Source::StepCounter
-                | Source::Pickup
-                | Source::DoubleTwist
-                | Source::SignificantMotion
+            Source::StepCounter | Source::Pickup | Source::DoubleTwist | Source::SignificantMotion
         )
     }
 
@@ -178,6 +175,13 @@ const MOTION_NS: u64 = NS / 30;
 /// The sensor core's timestamp, DSP clock ticks at 19.2 MHz, in ns.
 fn ssc_ns(ticks: u64) -> u64 {
     (u128::from(ticks) * 625 / 12) as u64
+}
+
+/// The first float of a standard sensor event (ambient light, pressure):
+/// packed in field 1, or one fixed32 per value. A barometer reports one
+/// value in hPa, an ambient light sensor one in lux.
+fn first_float(payload: &[u8]) -> Option<f32> {
+    pb::field(payload, 1)?.floats().first().copied()
 }
 
 /// Whether a value last published at `at` may be published again at `now`,
@@ -1041,12 +1045,10 @@ impl State {
                     _ => return,
                 }
             }
-            (Source::Light, msg::MEASUREMENT) => {
-                match pb::field(&e.payload, 1).and_then(|v| v.floats().first().copied()) {
-                    Some(lux) => Reading::Lux(lux),
-                    None => return,
-                }
-            }
+            (Source::Light, msg::MEASUREMENT) => match first_float(&e.payload) {
+                Some(lux) => Reading::Lux(lux),
+                None => return,
+            },
             (Source::WiseRgb, msg::MEASUREMENT) => match floats().get(WISE_RGB_LUX) {
                 Some(&lux) => Reading::Lux(lux),
                 None => return,
@@ -1057,6 +1059,10 @@ impl State {
                     None => return,
                 }
             }
+            (Source::Pressure, msg::MEASUREMENT) => match first_float(&e.payload) {
+                Some(hpa) => Reading::Pressure(hpa),
+                None => return,
+            },
             _ => return,
         };
         self.reading(reading, ssc_ns(e.timestamp));
@@ -1215,7 +1221,9 @@ fn heading_accuracy(radians: Option<f32>) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use super::first_float;
     use crate::fusion::heading;
+    use crate::pb::Writer;
 
     /// A turn of `degrees` about `axis` as a rotation vector.
     fn turn(axis: [f32; 3], degrees: f32) -> (f32, f32, f32, f32) {
@@ -1251,6 +1259,16 @@ mod tests {
         // Lying on a desk, steinerctl raw rotv.
         let h = heading(0.0088, -0.0078, -0.938, 0.3465);
         assert!((h - 139.5).abs() < 1.0, "{h}");
+    }
+
+    #[test]
+    fn one_float_event_reads_like_a_barometer_or_light_sensor() {
+        let packed = Writer::new().bytes(1, &1008.5f32.to_le_bytes()).finish();
+        assert_eq!(first_float(&packed), Some(1008.5));
+        let unpacked = Writer::new().float(1, 12.25).finish();
+        assert_eq!(first_float(&unpacked), Some(12.25));
+        assert_eq!(first_float(&[]), None);
+        assert_eq!(first_float(&Writer::new().varint(2, 3).finish()), None);
     }
 
     #[test]
