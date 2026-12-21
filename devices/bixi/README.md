@@ -46,7 +46,9 @@ Therefore, `bixi` does **not** duplicate `boot/package.py`, `pudding-usb`, or `p
 - `rootfs/etc/wireplumber/wireplumber.conf.d/51-bixi-audio.conf`: enables `api.alsa.soft-mixer = true` and sets `device.description = "Xiaomi MIX Flip 2"` for `alsa_card.platform-sound` and `alsa_card.Xiaomi-MIX-Flip-2`.
 - `audio/Xiaomi-MIX-Flip-2.m4`: AudioReach topology matching the two enabled DAI links in `sm8750-xiaomi-bixi.dts` (`hw,0` = `MultiMedia1` -> `SECONDARY_TDM_RX_0` for 3x CS35L43, capped stream gain `VOL_CTRL_MAX=8192`; `hw,1` = `MultiMedia2` <- `VA_CODEC_DMA_TX_0` for LPASS VA DMIC0..5; defaults to 4-slot 32-bit TDM `0x0f` on lane 1 `gpio124` per FDT `qcom,tdm-max-slots = <4>`, with `-D TDM_NSLOTS=8 -D TDM_SLOT_MASK=0xff` option). Paired with `services/audio/ucm/ucm2/conf.d/sm8750/Xiaomi-MIX-Flip-2.conf` and `Qualcomm/sm8750/Xiaomi-MIX-Flip-2/HiFi.conf`. Not yet compiled to `.bin` in this workspace because `m4` and `alsatplg` are not installed in the container.
 - `boot/tail/phone.conf`: enables `modem=dmail` (`dmail.service`) and `sensors=adsp` (`hexagonrpcd@adsp.service`), `ufs-boot-lpm=on`, and `runtime-pm-auto=a600000.usb,88e3000.phy`.
-- `boot/tail/stock-firmware.conf`: binds `modem`/`modemfirmware` (both `vfat`, `image/`) read-only: ADSP/CDSP/SOCCP/IPA firmware at `qcom/sm8750/xiaomi/bixi`, the modem image and `modem_pr/` at `qcom/sm8750/xiaomi/bixi-modem`.
+- `boot/tail/stock-firmware.conf`: binds `modem`/`modemfirmware` (both `vfat`, `image/`) read-only: ADSP/CDSP/SOCCP/IPA firmware at `qcom/sm8750/xiaomi/bixi`, the modem image and `modem_pr/` at `qcom/sm8750/xiaomi/bixi-modem`. It also mounts stock `odm` (`super/odm$slot`) at `/run/stock-firmware/odm`, read-only, for the fingerprint model weights (`odm/lib64/libgf_hal.so`); nothing from stock is copied into the tail.
+- `boot/tail/fingerprint/sensor.conf`: Goodix GF3626 side capacitive sensor with `Worker=gf3626-qtee`, `Contact=sensor` (no overlay mark). Reads stock `modem/image/gfbixi.b00..b08` and `odm/lib64/libgf_hal.so` through `stock-firmware`; see Fingerprint.
+- `boot/tail/phone.conf`: also enables `secure-storage=qseecom` and `gatekeeper=qseecom` for the legacy QSEECOM keymaster64/gatekeeper64 listeners the fingerprint auth token (HAT) and native PIN use.
 - `boot/tail/dmail/device.toml`: the modem's data path for dmail: embedded IPA endpoint 1, AP to modem 2, modem to AP 24, QMAPv5 (the IPA v5.5 endpoints as on SM8550/Kaanapali).
 - `boot/build-boot.sh`: compiles `Xiaomi-MIX-Flip-2-tplg.bin`, stages required vault firmware (`ath12k/WCN7860/hw2.0/`, `qca/gng*`, `qcom/gen80000_*`, `qcom/sm8750/xiaomi/bixi/{gen80000_zap.mbn,vpu35_4v.mbn}`), runs `image/boot-tail`, and packs `boot-$NAME.img` via `android-gki boot` (using either `$PERPETUA_BUILD/releases/devices-$N-bixi` or `$RELEASE_DIR`, e.g. extracted from CI artifact `bixi-kernel-devices-2`).
 
@@ -133,3 +135,137 @@ dmailctl status
 `dmailctl data up APN` exercises the IPA/rmnet path once `rmnet_ipa0` appears;
 without the IPA DT node, SIM/registration/SMS can still be tested but mobile
 data cannot.
+
+## Fingerprint
+
+The MIX Flip 2's side (power-key) fingerprint sensor is a **Goodix GF3626
+("Milan")** capacitive sensor. Stock bixi does not use Beanpod or MiTEE for
+it: `/odm/bin/hw/mfp-daemon` loads Goodix's HAL (`/odm/lib64/hw/fingerprint.goodix.so`,
+`libgf_hal.so`, `libgf_ca.so`), and `libgf_ca.so` starts the signed `gfbixi`
+trustlet from stock modem (`/vendor/firmware_mnt/image/gfbixi.b00..b08`,
+`QSEECom_start_app("/vendor/firmware_mnt/image", "gfbixi")`) and sends
+`QSEECom_send_modified_cmd` commands. That is QTEE, not MiTEE: stock's
+`mitee_dlkm` is an OP-TEE-derived TEE (`/dev/tee0`, `/odm/mitee/ta/*.ta`,
+`tee-supplicant`) for TUI/other services. Linux only owns the 3.3 V rail,
+reset and IRQ (stock `xiaomi-fp`/`mi_fp`: reset TLMM 111 active low, IRQ
+TLMM 85 pull-down rising edge, supply `pm_humu_l9` 3.3 V); the sensor's SPI
+bus belongs to QTEE.
+
+Stock FDT evidence (`xiaomi_fingerprint`, `compatible = "xiaomi,xiaomi-fp"`,
+`xiaomi,vendor_names = "O8_n1_141"`): `xiaomi,gpio_irq = <&tlmm 85>`,
+pinctrl `fingerprint_reset_high/low` on gpio111, `fingerprint_irq_default` on
+gpio85, `fp_3v3_vreg-supply` = `pm_humu_l9` (0x325aa0 = 3300000 uV, HPM).
+Model weights in stock `odm/lib64/libgf_hal.so`: `__asp_Cap_A_5_bin`,
+`__asp_Cap_B_3_bin`, `__asp_Cap_A_Retry_1_bin`, `__asp_Cap_B_Retry_1_bin`,
+`DLWeightLightGF3626_4_0_0_2MisTouch` (tb373fu's older libgf_hal has
+`A_4/B_2` + `DubaiB4`; the worker tries bixi's symbols first).
+
+### Kernel (linux-perpetua, branch `bixi-fingerprint-kernel`, commit b49b1a583)
+
+- `sm8750-xiaomi-bixi.dts`: root `fingerprint { compatible = "goodix,gf3626";
+  reset-gpios = <&tlmm 111 GPIO_ACTIVE_LOW>; interrupt-gpios = <&tlmm 85
+  GPIO_ACTIVE_HIGH>; vdd-supply = <&vreg_l9b_3p3>; pinctrl-0 =
+  <&fingerprint_reset_default>, <&fingerprint_irq_default>; }`; PM8550 LDO9
+  as `vreg_l9b_3p3` under `&apps_rsc regulators-0` (stock `rpmh-regulator-ldob9`/
+  `pm_humu_l9`; no ldo9 existed in the bixi board tree); TLMM states on
+  gpio111 (gpio, drive 2 mA, bias-disable) and gpio85 (gpio, drive 2 mA,
+  bias-pull-down). `drivers/misc/tee-fp.c` already matches `goodix,gf3626`
+  (5 ms settle after the 10 ms reset pulse) and exposes `/dev/tee_fp`.
+- `devices/bixi/kernel.config`: `CONFIG_TEE_FP=y` and
+  `CONFIG_QCOM_QSEECOM_APP=y` (legacy `/dev/qseecom_app` for keymaster64 /
+  gatekeeper64 / RPMB+GPFS listeners). `CONFIG_QCOMTEE=y` is already in
+  `qcom.config`; `qcom_scm` registers the `qcomtee` platform device
+  (`/dev/tee0`) when QTEE answers the smcinvoke probe.
+
+### Phonewave
+
+- `services/fingerprint/gf3626/gf3626-qtee-worker.c` (built from
+  `gf3626-worker.c` with `GF3626_QTEE`; `gf3626-ta.h` assembles the TA):
+  loads `gfbixi` through `IQSEEComCompatAppLoader` on qcomtee `/dev/tee0`
+  from stock `modem/image/gfbixi.b00..b08` assembled in memory, drives power/
+  reset/IRQ via `/dev/tee_fp`, uploads the bixi model weights from stock
+  `odm/lib64/libgf_hal.so`, and authorizes enrollment through Denial's root
+  Gatekeeper broker. `GF3626_PROFILE=0` (default) sends the QSEECom
+  modified-command header layout read from stock `libgf_ca.so` (seq, target,
+  timestamp, command id and payload length; payload = 0x60-byte GF TA header
+  + data in the shared buffer; status in response[0], errno in response[1]);
+  `GF3626_PROFILE=2` sends the NX809J GUM5228-style QSEEComCompatApp
+  envelope (CA header + payload in the memory object). If
+  `GF_CMD_DETECT_SENSOR` fails on profile 0, `gf_ensure_init` retries once
+  with profile 2 and logs which answered. `GF3626_TA_DIR` / `GF3626_HAL_SO`
+  override the TA segment directory / model library path.
+- `gf3626-qtee-resident.service`: keeps `gfbixi` loaded and the sensor
+  initialized at boot (Type=notify, watchdog 30 s); `tail-units` enables it
+  for `Worker=gf3626-qtee`. The helper still runs the worker one-shot when no
+  resident socket is available.
+- `boot/tail/fingerprint/sensor.conf`: `Worker=gf3626-qtee`,
+  `Templates=5`, `Contact=sensor` (side capacitive; no mark, no
+  `denial/fingerprint.json`).
+- `image/recipes/fingerprint-phonewave/PKGBUILD`: builds/installs
+  `gf3626-qtee-worker` and its unit; host tests now include
+  `test-gf3626-assemble` (`test-assemble.c`, synthetic split ELF plus a real
+  `gfbixi` when `GF3626_TEST_TA_DIR` is set).
+- `stock-firmware.conf`: one-token addition to the modem layout,
+  `odm=super/odm$slot`, for `libgf_hal.so`. `gfbixi` is read in place from
+  `/run/stock-firmware/modem/image/`; no proprietary TA/firmware/model blob
+  is committed or copied into the tail. (Branch `bixi-fingerprint` merges
+  `bixi-modem`; the net diff against `bixi-modem` is this mount plus the
+  files above and the README section.)
+- Expected hashes for OS4.0.4.0.XOHCNXM (stock modem + odm, not committed):
+
+  | File | SHA-256 |
+  |---|---|
+  | `gfbixi.mdt` | `c5490a348bde54c7bdf2552907c7cbe1da756beb2084ddb8cb1434b5156c03e9` |
+  | `gfbixi.b00` | `de5f420c5d307df084e99ad0ddfacc6b0c866326707f357d59b88e28888817db` |
+  | `gfbixi.b08` | `52436de554771736f12b4b53b25b84ff463a075637b09893da85bc2da56d21ed` |
+  | `odm/lib64/libgf_hal.so` | `10f5d7d33967d3a0f20873ca91497a6b9fd4dc6c05dbcc8f914d41410bee333f` |
+
+  Assembled `gfbixi.elf` from those segments is 9,867,352 bytes (checked by
+  `test-gf3626-assemble`).
+
+### Device test (no interactive SSH)
+
+1. Boot Denial slot A once (the resident unit starts at boot; if
+   `/dev/tee0` or `/dev/tee_fp` is absent the unit is skipped, which the
+   journal records).
+2. From a root shell on the phone (stock slot B root / `bixi_cafe_diag` flow),
+   copy and run `devices/bixi/fingerprint-diag.sh`:
+   `sh /data/local/tmp/bixi_fingerprint_diag.sh`, then pull
+   `/sdcard/Download/bixi_fingerprint_diag.txt`.
+   The script checks stock firmware presence/hashes, the running kernel's
+   devices/drivers, mounts the Denial rootfs read-only and filters the last
+   four Denial journals for `qcomtee|QTEE|tee-fp|tee_fp|gf3626|gfbixi|
+   detect_sensor|init_finished|invoke cmd|stock-firmware`; it also lists the
+   installed worker/unit. On a Denial kernel (qcomtee + tee-fp present) it
+   runs `gf3626-qtee-worker probe` with both profiles.
+3. Boot-time success looks like `qcomtee: QTEE version ...` (or
+   `qcomtee QTEE version`) and
+   `GF3626 resident session ready after ... ms` with no
+   `gf3626-worker:` errors. Failure names the stage: `detect_sensor failed`
+   (QSEEComCompatApp request/response layout: compare profile 0 vs 2),
+   `init failed`, `model chunk N failed` (symbols/paths), `init_finished`,
+   or `set_active_group`.
+4. Functional check once the session is ready: `fprintd`/Settings enroll and
+   unlock (or from a Denial root shell `gf3626-qtee-worker list` /
+   `enroll`). `journalctl -u gf3626-qtee-resident -b` shows the worker's
+   stderr.
+
+### Unverified on device (first bring-up hypotheses)
+
+- The exact QSEEComCompatApp request/response layout `gfbixi` expects
+  (profile 0 derived from `libgf_ca.so` vs profile 2 from the GUM5228
+  worker); `dmesg`/`journal` logs from step 2 decide it.
+- Whether `gfbixi` alone suffices or the `fpapp`/`secauth` trustlets are
+  also required by stock's `mfp-daemon` flow.
+- Template storage: `gfbixi` uses Goodix's TEE storage
+  (`gf_tee_storage`, names under `/data/vendor_de/0/fpdata/`). If
+  `SAVE`/`ENUMERATE`/`AUTHENTICATE` return `GF_ERROR_OPEN_SECURE_OBJECT_FAILED`
+  / `GF_ERROR_FILE_*`, add the QSEECOM storage listeners
+  (`qseecom-secure-storage`, already enabled by `secure-storage=qseecom`)
+  and/or a qcomtee file-service listener as the goodix worker uses.
+- Reset settle: `tee-fp` uses 5 ms for `goodix,gf3626`; stock `mi_fp`
+  defaults to 10 ms low/high. If detection is flaky, add a bixi-specific
+  settle to `tee-fp`.
+- HAT/enrollment needs `gatekeeper=qseecom` (and stock QTEE keymaster) in
+  place before the first enrollment; verification of an existing template
+  does not need the HAT.

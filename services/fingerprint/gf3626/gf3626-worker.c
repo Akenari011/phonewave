@@ -1,12 +1,19 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* Native UFW1/UFF1 worker for the Goodix GF3626 (Milan) capacitive fingerprint
- * sensor on Microtrust Beanpod iSEE TEE (Lenovo Idea Tab Pro / tb373fu).
+ * sensor. Two TEE builds share this file:
  *
- * Talks to the signed Goodix TA (7778c03fc30c4dd0a319ea29643d4d4b.ta) over
- * /dev/tee0, controls power/reset and interrupts via /dev/tee_fp, loads the
- * vendor anti-spoofing and mistouch weights read-only from stock vendor_b's
- * libgf_hal.so, and authorizes enrollment via Denial's root Gatekeeper broker.
- * Templates are stored sealed by the TA via Beanpod's VFS/RPMB storage. */
+ * - gf3626-worker (Beanpod iSEE, tb373fu): opens the signed TA
+ *   7778c03fc30c4dd0a319ea29643d4d4b.ta on /dev/tee0 with TEE_IOC_OPEN_SESSION;
+ *   templates stay sealed by the TA in Beanpod's VFS/RPMB storage.
+ * - gf3626-qtee-worker (Qualcomm QTEE, bixi; built with -DGF3626_QTEE): loads
+ *   the signed `gfbixi` TA (stock modem partition image/gfbixi.b00..b08) through
+ *   IQSEEComCompatAppLoader on the qcomtee /dev/tee0, as the stock Goodix CA
+ *   library (libgf_ca.so `QSEECom_start_app`) does, and sends the GF_CMD_*
+ *   commands over QSEEComCompatApp.
+ *
+ * Both control power/reset and interrupts via /dev/tee_fp, load the vendor
+ * anti-spoofing and mistouch weights read-only from the stock libgf_hal.so,
+ * and authorize enrollment via Denial's root Gatekeeper broker. */
 #define _GNU_SOURCE
 #include <elf.h>
 #include <errno.h>
@@ -31,6 +38,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef GF3626_QTEE
+#include "qcomtee_object.h"
+#include "qcomtee_object_types.h"
+#endif
+
 #define GOODIX_NATIVE_GROUP 941003u
 
 static volatile sig_atomic_t worker_stopping;
@@ -38,18 +50,39 @@ static volatile sig_atomic_t worker_stopping;
 #include "../goodix/goodix-authorization.h"
 #include "gf3626-packets.h"
 
+#ifdef GF3626_QTEE
+#include "gf3626-ta.h"
+#endif
+
 #define GF_TEE_DEVICE		"/dev/tee0"
 #define GF_FP_DEVICE		"/dev/tee_fp"
+#ifdef GF3626_QTEE
+/* bixi's Goodix model weights live in stock odm, mounted read-only by
+ * stock-firmware at /run/stock-firmware/odm. */
+#define GF_HAL_SO_PATH		"/run/stock-firmware/odm/lib64/libgf_hal.so"
+#else
 #define GF_HAL_SO_PATH		"/run/stock-firmware/vendor/lib64/libgf_hal.so"
+#endif
+#define GF_HAL_SO_ENV		"GF3626_HAL_SO"
 #define GF_RUNTIME		"/run/phonewave-fingerprint"
 #define GF_SOCKET		GF_RUNTIME "/worker.sock"
 #define GF_SHM_SIZE		0x80000u
 
+#ifdef GF3626_QTEE
+#define GF_TA_NAME		"gfbixi"
+#define GF_TA_DIR		"/run/stock-firmware/modem/image"
+#define GF_APP_LOADER_SID	122u
+#define GF_TA_DIR_ENV		"GF3626_TA_DIR"
+#define GF_PROFILE_ENV		"GF3626_PROFILE"
+#endif
+
+#ifndef GF3626_QTEE
 /* Goodix GF3626 TA UUID: 7778c03f-c30c-4dd0-a319-ea29643d4d4b */
 static const uint8_t gf_ta_uuid[16] = {
 	0x77, 0x78, 0xc0, 0x3f, 0xc3, 0x0c, 0x4d, 0xd0,
 	0xa3, 0x19, 0xea, 0x29, 0x64, 0x3d, 0x4d, 0x4b,
 };
+#endif
 
 struct gf_ctx {
 	int tee_fd;
@@ -59,6 +92,11 @@ struct gf_ctx {
 	bool session_open;
 	int shm_fd;
 	int32_t shm_id;
+	#ifdef GF3626_QTEE
+	struct qcomtee_object *root, *env, *loader, *app_mem, *sbuf, *app;
+	uint32_t sequence;
+	int profile;
+	#endif
 	size_t shm_size;
 	uint8_t *shm_buf;
 	uint8_t *irq_buf;
@@ -108,6 +146,9 @@ static int emit_line(struct gf_ctx *g, const char *line)
 	return fprintf(g->records, "%s\n", line) < 0 || fflush(g->records) ? -EPIPE : 0;
 }
 
+static void gf_close_session(struct gf_ctx *g);
+
+#ifndef GF3626_QTEE
 static int gf_open_session(struct gf_ctx *g)
 {
 	struct {
@@ -226,6 +267,239 @@ static int gf_invoke(struct gf_ctx *g, uint32_t cmd_id,
 		memcpy(payload, g->shm_buf + GF_CA_HDR_SIZE, plen);
 	return (int)status;
 }
+
+#else /* GF3626_QTEE */
+
+static struct qcomtee_param gf_qin(void *p, size_t n)
+{
+	return (struct qcomtee_param){ .attr = QCOMTEE_UBUF_INPUT, .ubuf = { p, n } };
+}
+
+static struct qcomtee_param gf_qout(void *p, size_t n)
+{
+	return (struct qcomtee_param){ .attr = QCOMTEE_UBUF_OUTPUT, .ubuf = { p, n } };
+}
+
+static struct qcomtee_param gf_qobj(struct qcomtee_object *o)
+{
+	return (struct qcomtee_param){ .attr = QCOMTEE_OBJREF_INPUT, .object = o };
+}
+
+static struct qcomtee_param gf_qnew(void)
+{
+	return (struct qcomtee_param){ .attr = QCOMTEE_OBJREF_OUTPUT };
+}
+
+static int gf_load_ta(uint8_t **out, size_t *out_len)
+{
+	const char *loc = getenv(GF_TA_DIR_ENV);
+	if (!loc || !*loc)
+		return gf3626_assemble_ta(GF_TA_DIR, GF_TA_NAME, out, out_len);
+	struct stat st;
+	if (!stat(loc, &st) && S_ISREG(st.st_mode))
+		return gf3626_read_file(loc, out, out_len, GF3626_TA_MAX_SIZE);
+	return gf3626_assemble_ta(loc, GF_TA_NAME, out, out_len);
+}
+
+static int gf_open_session(struct gf_ctx *g)
+{
+	uint8_t *ta = NULL;
+	size_t ta_len = 0;
+	int rc = gf_load_ta(&ta, &ta_len);
+	if (rc) {
+		fprintf(stderr, "gf3626-worker: load %s TA: %s\n", GF_TA_NAME, strerror(-rc));
+		return rc;
+	}
+	g->profile = 0;
+	const char *profile = getenv(GF_PROFILE_ENV);
+	if (profile && *profile)
+		g->profile = atoi(profile);
+
+	g->root = qcomtee_object_root_init(GF_TEE_DEVICE, ioctl, NULL, NULL);
+	if (!g->root) {
+		free(ta);
+		fprintf(stderr, "gf3626-worker: qcomtee root init failed\n");
+		return -ENODEV;
+	}
+	uint32_t uid = geteuid();
+	unsigned char credentials[] = {
+		0xa2, 1, 0x1a, uid >> 24, uid >> 16, uid >> 8, uid, 3, 0x6d,
+		'g', 'o', 'o', 'd', 'i', 'x', '-', 'w', 'o', 'r', 'k', 'e', 'r',
+	};
+	struct qcomtee_param reg[] = { gf_qin(credentials, sizeof(credentials)), gf_qnew() };
+	qcomtee_result_t res = UINT32_MAX;
+	if (qcomtee_object_invoke(g->root, 1, reg, 2, &res) || res || !reg[1].object) {
+		fprintf(stderr, "gf3626-worker: register client env failed res=%d\n", (int32_t)res);
+		free(ta);
+		gf_close_session(g);
+		return -EACCES;
+	}
+	g->env = reg[1].object;
+
+	uint32_t sid = GF_APP_LOADER_SID;
+	struct qcomtee_param op[] = { gf_qin(&sid, sizeof(sid)), gf_qnew() };
+	res = UINT32_MAX;
+	if (qcomtee_object_invoke(g->env, 0, op, 2, &res) || res || !op[1].object) {
+		fprintf(stderr, "gf3626-worker: open QSEEComCompatApp loader failed res=%d\n", (int32_t)res);
+		free(ta);
+		gf_close_session(g);
+		return -EIO;
+	}
+	g->loader = op[1].object;
+
+	if (qcomtee_memory_object_alloc(ta_len, g->root, &g->app_mem) || !g->app_mem) {
+		free(ta);
+		gf_close_session(g);
+		return -ENOMEM;
+	}
+	memcpy(qcomtee_memory_object_addr(g->app_mem), ta, ta_len);
+	free(ta);
+
+	if (qcomtee_memory_object_alloc(GF_SHM_SIZE, g->root, &g->sbuf) || !g->sbuf) {
+		gf_close_session(g);
+		return -ENOMEM;
+	}
+	g->shm_buf = qcomtee_memory_object_addr(g->sbuf);
+	g->shm_size = GF_SHM_SIZE;
+	memset(g->shm_buf, 0, g->shm_size);
+
+	char name[] = GF_TA_NAME;
+	struct qcomtee_param ld[] = { gf_qin(name, sizeof(name) - 1), gf_qobj(g->app_mem), gf_qnew() };
+	res = UINT32_MAX;
+	if (qcomtee_object_invoke(g->loader, 0, ld, 3, &res) || res || !ld[2].object) {
+		fprintf(stderr, "gf3626-worker: load %s failed res=%d\n", name, (int32_t)res);
+		gf_close_session(g);
+		return -EIO;
+	}
+	g->app = ld[2].object;
+	return 0;
+}
+
+static void gf_close_session(struct gf_ctx *g)
+{
+	if (g->app) {
+		/* QSEEComCompatApp op 2 unloads the application; best effort. */
+		qcomtee_result_t res = UINT32_MAX;
+		(void)qcomtee_object_invoke(g->app, 2, NULL, 0, &res);
+		qcomtee_object_refs_dec(g->app);
+		g->app = NULL;
+	}
+	if (g->sbuf) {
+		if (g->shm_buf) {
+			explicit_bzero(g->shm_buf, g->shm_size);
+			g->shm_buf = NULL;
+		}
+		qcomtee_memory_object_release(g->sbuf);
+		g->sbuf = NULL;
+	}
+	if (g->app_mem) {
+		qcomtee_memory_object_release(g->app_mem);
+		g->app_mem = NULL;
+	}
+	if (g->loader) {
+		qcomtee_object_refs_dec(g->loader);
+		g->loader = NULL;
+	}
+	if (g->env) {
+		qcomtee_object_refs_dec(g->env);
+		g->env = NULL;
+	}
+	if (g->root) {
+		qcomtee_object_refs_dec(g->root);
+		g->root = NULL;
+	}
+}
+
+/* Invoke a Goodix GF3626 command through QSEEComCompatApp.
+ *
+ * The stock libgf_ca.so builds a 128-byte request header (seq at +8, target
+ * HAL at +12, timestamp in ms at +16, command id at +32, payload length at
+ * +36), copies the TA header + command payload (the 0x60-byte GF TA header
+ * and its data) into a shared buffer, and calls QSEECom_send_modified_cmd.
+ * QSEEComCompatApp takes those as the request/response buffers and a memory
+ * object; the TA answers with status in response[0], TEE errno in response[1]
+ * and the response payload in the shared memory object.
+ *
+ * GF3626_PROFILE=2 selects the alternative envelope used on the NX809J Goodix
+ * GUM5228 TA (CA header + payload in the memory object, size/seq/timestamp in
+ * the request), for bring-up experiments with a TA that expects it. */
+static int gf_invoke(struct gf_ctx *g, uint32_t cmd_id, void *payload, uint32_t plen)
+{
+	if (!g->app || !g->sbuf || !g->shm_buf || plen > g->shm_size)
+		return -EINVAL;
+	uint8_t *sb = g->shm_buf;
+	uint32_t request[16] = { 0 }, response[16] = { 0 };
+	uint32_t request_out[16] = { 0 }, response_out[16] = { 0 };
+	uint32_t offsets[4] = { 0 }, is64 = 1;
+	uint64_t now_ms = (uint64_t)time(NULL) * 1000u;
+	uint32_t total;
+
+	if (g->profile == 2) {
+		total = (uint32_t)gf_encode_cmd(sb, g->shm_size, cmd_id, payload, plen);
+		if (!total)
+			return -EMSGSIZE;
+		request[2] = total;
+		request[3] = ++g->sequence;
+		memcpy(request + 4, &now_ms, 8);
+	} else {
+		if (plen)
+			memcpy(sb, payload, plen);
+		total = plen;
+		request[2] = ++g->sequence;
+		request[3] = GF_TARGET_HAL;
+		memcpy(request + 4, &now_ms, 8);
+		request[8] = cmd_id;
+		request[9] = plen;
+	}
+
+	struct qcomtee_param p[] = {
+		gf_qin(request, sizeof(request)),
+		gf_qin(response, sizeof(response)),
+		gf_qin(offsets, sizeof(offsets)),
+		gf_qin(&is64, sizeof(is64)),
+		gf_qout(request_out, sizeof(request_out)),
+		gf_qout(response_out, sizeof(response_out)),
+		gf_qobj(g->sbuf), gf_qobj(NULL), gf_qobj(NULL), gf_qobj(NULL),
+	};
+	qcomtee_result_t svc = UINT32_MAX;
+	int ret = qcomtee_object_invoke(g->app, 0, p, 10, &svc);
+	if (ret || svc) {
+		fprintf(stderr, "gf3626-worker: invoke cmd=0x%x transport=%d service=%d\n",
+			cmd_id, ret, (int32_t)svc);
+		g->broken = true;
+		return -EIO;
+	}
+
+	int status;
+	if (g->profile == 2) {
+		uint32_t pkt_status = gf_decode_status(sb, total);
+		status = (int32_t)(response[7] ? response[7] : pkt_status);
+		if (payload && plen)
+			memcpy(payload, sb + GF_CA_HDR_SIZE, plen);
+	} else {
+		uint32_t ta_status = response[0], tee_errno = response[1];
+		/* Some QSEEComCompatApp builds put the result in the out buffers. */
+		if (!ta_status && !tee_errno && (response_out[0] || response_out[1])) {
+			ta_status = response_out[0];
+			tee_errno = response_out[1];
+		}
+		if (tee_errno) {
+			fprintf(stderr, "gf3626-worker: invoke cmd=0x%x ta_status=%d errno=%d\n",
+				cmd_id, (int32_t)ta_status, (int32_t)tee_errno);
+			return -EIO;
+		}
+		status = (int32_t)ta_status;
+		if (payload && plen)
+			memcpy(payload, sb, plen);
+	}
+	if (status != 0)
+		fprintf(stderr, "gf3626-worker: cmd=0x%x status=%d resp=%u,%u,%u,%u out=%u,%u\n",
+			cmd_id, status, response[0], response[1], response[6], response[7],
+			response_out[0], response_out[1]);
+	return status;
+}
+
+#endif /* GF3626_QTEE */
 
 static int gf_power_on(struct gf_ctx *g)
 {
@@ -347,6 +621,20 @@ static int gf_upload_model_buf(struct gf_ctx *g, const uint8_t *model_buf)
 	return rc;
 }
 
+static int read_elf_symbol_any(const uint8_t *elf, size_t elen,
+			       const char *const *names, size_t count,
+			       void *dst, size_t want_len, const char **used)
+{
+	for (size_t i = 0; i < count; i++) {
+		if (!read_elf_symbol(elf, elen, names[i], dst, want_len)) {
+			if (used)
+				*used = names[i];
+			return 0;
+		}
+	}
+	return -ENOENT;
+}
+
 static int gf_upload_models(struct gf_ctx *g, const uint8_t *cfg)
 {
 	uint32_t chip = gf_get32(cfg + GF_CFG_CHIP_TYPE_OFF);
@@ -357,10 +645,13 @@ static int gf_upload_models(struct gf_ctx *g, const uint8_t *cfg)
 	if (!asp_en && !mistouch)
 		return 0;
 
-	int fd = open(GF_HAL_SO_PATH, O_RDONLY | O_CLOEXEC);
+	const char *hal_path = getenv(GF_HAL_SO_ENV);
+	if (!hal_path || !*hal_path)
+		hal_path = GF_HAL_SO_PATH;
+	int fd = open(hal_path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) {
 		fprintf(stderr, "gf3626-worker: open %s: %s\n",
-			GF_HAL_SO_PATH, strerror(errno));
+			hal_path, strerror(errno));
 		return -errno;
 	}
 	struct stat st;
@@ -382,10 +673,15 @@ static int gf_upload_models(struct gf_ctx *g, const uint8_t *cfg)
 
 	int rc = 0;
 	if (asp_en) {
-		const char *s1 = asp_b ? "__asp_Cap_B_2_bin" : "__asp_Cap_A_4_bin";
+		/* The GF3626 model generation differs between stock builds: bixi's
+		 * libgf_hal.so has Cap_A_5 / Cap_B_3, tb373fu's has Cap_A_4 / Cap_B_2. */
+		const char *const b_names[] = { "__asp_Cap_B_3_bin", "__asp_Cap_B_2_bin" };
+		const char *const a_names[] = { "__asp_Cap_A_5_bin", "__asp_Cap_A_4_bin" };
+		const char *const *s1 = asp_b ? b_names : a_names;
 		const char *s2 = asp_b ? "__asp_Cap_B_Retry_1_bin" : "__asp_Cap_A_Retry_1_bin";
-		rc = read_elf_symbol(elf, elen, s1, model + GF_MODEL_DATA1_OFF,
-				     GF_MODEL_ASP1_LEN);
+		const char *used = NULL;
+		rc = read_elf_symbol_any(elf, elen, s1, 2, model + GF_MODEL_DATA1_OFF,
+					 GF_MODEL_ASP1_LEN, &used);
 		if (!rc)
 			rc = read_elf_symbol(elf, elen, s2, model + GF_MODEL_DATA2_OFF,
 					     GF_MODEL_ASP2_LEN);
@@ -395,25 +691,29 @@ static int gf_upload_models(struct gf_ctx *g, const uint8_t *cfg)
 			rc = gf_upload_model_buf(g, model);
 		} else {
 			fprintf(stderr, "gf3626-worker: missing ASP weights (%s/%s): %d\n",
-				s1, s2, rc);
+				used ? used : s1[0], s2, rc);
 		}
 	}
 
 	if (!rc && mistouch) {
-		const char *msym = "DLWeightLightDubaiB4_4_4_0MisTouch";
+		const char *const msyms[] = {
+			"DLWeightLightGF3626_4_0_0_2MisTouch",
+			"DLWeightLightDubaiB4_4_4_0MisTouch",
+		};
+		const char *used = NULL;
 		if (chip != GF_CHIP_GF3626)
 			fprintf(stderr, "gf3626-worker: unexpected chip 0x%x for mistouch\n",
 				chip);
 		memset(model, 0, GF_LEN_MODEL_BUF);
 		gf_put32(model + GF_MODEL_TYPE_OFF, 1u);
 		gf_put32(model + GF_MODEL_MISTOUCH_LEN_OFF, GF_MODEL_MISTOUCH_WORDS);
-		rc = read_elf_symbol(elf, elen, msym, model + GF_MODEL_DATA1_OFF,
-				     GF_MODEL_MISTOUCH_BYTES);
+		rc = read_elf_symbol_any(elf, elen, msyms, 2, model + GF_MODEL_DATA1_OFF,
+					 GF_MODEL_MISTOUCH_BYTES, &used);
 		if (!rc)
 			rc = gf_upload_model_buf(g, model);
 		else
 			fprintf(stderr, "gf3626-worker: missing mistouch weights (%s): %d\n",
-				msym, rc);
+				used ? used : msyms[0], rc);
 	}
 
 	free(model);
@@ -444,6 +744,19 @@ static int gf_ensure_init(struct gf_ctx *g)
 		st = gf_invoke(g, GF_CMD_DETECT_SENSOR, detect, sizeof(detect));
 		if (st == 0)
 			break;
+#ifdef GF3626_QTEE
+		/* Bring-up fallback: libgf_ca builds a 128-byte QSEECom request
+		 * header for gfbixi; if the TA does not answer that layout, try the
+		 * GUM5228-style QSEEComCompatApp envelope (GF3626_PROFILE=2) once
+		 * before giving up. The resident service logs which one worked. */
+		if (g->profile == 0 && !getenv(GF_PROFILE_ENV)) {
+			fprintf(stderr, "gf3626-worker: detect_sensor failed (status %d); trying profile 2\n", st);
+			g->profile = 2;
+			g->broken = false;
+			attempt--;
+			continue;
+		}
+#endif
 		if (st < 0)
 			return st;
 		(void)ioctl(g->fp_fd, TEE_FP_IOC_RESET);
@@ -1266,13 +1579,16 @@ static int resident_serve(void)
 	if (!g.irq_buf)
 		return 1;
 
+#ifndef GF3626_QTEE
 	g.tee_fd = open(GF_TEE_DEVICE, O_RDWR | O_CLOEXEC);
 	if (g.tee_fd < 0) {
 		fprintf(stderr, "gf3626-worker: open %s: %s\n", GF_TEE_DEVICE, strerror(errno));
 		free(g.irq_buf);
 		return 1;
 	}
+#endif
 	if (gf_open_session(&g) < 0) {
+		fprintf(stderr, "gf3626-worker: TEE session failed\n");
 		close(g.tee_fd);
 		free(g.irq_buf);
 		return 1;
@@ -1381,11 +1697,16 @@ static int resident_serve(void)
 			fprintf(stderr, "gf3626-worker: TEE session broken, reopening\n");
 			gf_power_off(&g);
 			gf_close_session(&g);
+#ifndef GF3626_QTEE
 			close(g.tee_fd);
 			g.tee_fd = -1;
 			g.broken = false;
 			g.tee_fd = open(GF_TEE_DEVICE, O_RDWR | O_CLOEXEC);
 			if (g.tee_fd < 0 || gf_open_session(&g) < 0 || gf_ensure_init(&g) < 0) {
+#else
+			g.broken = false;
+			if (gf_open_session(&g) < 0 || gf_ensure_init(&g) < 0) {
+#endif
 				fprintf(stderr, "gf3626-worker: reopen failed, exiting\n");
 				goto done;
 			}
@@ -1566,6 +1887,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+#ifndef GF3626_QTEE
 	g.tee_fd = open(GF_TEE_DEVICE, O_RDWR | O_CLOEXEC);
 	if (g.tee_fd < 0) {
 		fprintf(stderr, "gf3626-worker: open %s: %s\n", GF_TEE_DEVICE, strerror(errno));
@@ -1573,6 +1895,7 @@ int main(int argc, char **argv)
 		fclose(records);
 		return 1;
 	}
+#endif
 
 	int rc = gf_open_session(&g);
 	if (!rc) {

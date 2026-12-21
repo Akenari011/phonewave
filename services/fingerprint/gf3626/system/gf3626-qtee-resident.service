@@ -1,0 +1,34 @@
+# Resident Goodix GF3626 capacitive fingerprint session on Qualcomm QTEE
+# (QSEEComCompatApp over qcomtee): keeps the signed gfbixi TA loaded and the
+# sensor initialized for the whole boot so verify is immediate.
+[Unit]
+Description=Goodix GF3626 QTEE fingerprint session
+After=systemd-tmpfiles-setup.service
+Before=fprintd.service
+ConditionPathExists=/dev/tee0
+ConditionPathExists=/dev/tee_fp
+ConditionPathExists=/run/stock-firmware/modem/image/gfbixi.b00
+ConditionPathExists=/run/stock-firmware/odm/lib64/libgf_hal.so
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/phonewave-fingerprint/gf3626-qtee-worker serve
+WatchdogSec=30
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+StateDirectory=phonewave-fingerprint
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ReadOnlyPaths=/run/stock-firmware
+ReadWritePaths=/run/phonewave-fingerprint -/run/fingerprint-enroll
+DevicePolicy=closed
+DeviceAllow=/dev/tee0 rw
+DeviceAllow=/dev/tee_fp rw
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
