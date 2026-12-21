@@ -226,7 +226,8 @@ A device whose kernel needs it records it in its boot tail
   A phone whose firmware lies in several partitions, or in logical ones
   inside `super`, gives a layout instead (`mounts`, `copies`, `firmware`,
   `files`; the comment at the top of `image/stock-firmware` says how), as
-  the MediaTek phones do. `stock-firmware --lp-table SUPER NAME SLOT` prints
+  the MediaTek phones do; a `mounts` source may be erofs, ext4 or vfat.
+  `stock-firmware --lp-table SUPER NAME SLOT` prints
   a logical partition's device-mapper table, and `image/tests/stock-firmware-lp`
   checks that reader.
 - `stock-firmware.sha256`: the hashes of that release's files. The signed
