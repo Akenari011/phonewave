@@ -119,6 +119,8 @@ adb shell su -c 'blockdev --getsize64 /dev/block/by-name/modem_a; blockdev --get
 
 # On Denial, as root (SSH): firmware, remoteproc, rmtfs, QRTR, dmail.
 ls /usr/lib/modules/$(uname -r)/firmware/qcom/sm8750/xiaomi/bixi-modem/modem.mdt
+ls -l /etc/dmail/device.toml 2>/dev/null || true   # must be absent, or the tail's file
+grep -q ipa_expected /usr/lib/dmail/modem-setup && echo modem-setup-new || echo modem-setup-old
 cat /sys/class/remoteproc/remoteproc*/name /sys/class/remoteproc/remoteproc*/state
 ls -l /dev/qcom_rmtfs_mem1
 systemctl status rmtfs tqftpserv dmail --no-pager
