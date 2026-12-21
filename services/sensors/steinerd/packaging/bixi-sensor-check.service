@@ -1,0 +1,19 @@
+[Unit]
+Description=Check bixi's sensors after boot
+Documentation=file:/var/log/bixi-sensor-check.txt
+# steinerd is normally D-Bus activated by Denial's first claim; starting it
+# here lets the check see the sensors before the session does.
+After=dbus.service hexagonrpcd@adsp.service steinerd.service
+Wants=steinerd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/bixi-sensor-check.sh
+# The check waits for the sensor core and then runs ~30 s of captures.
+TimeoutStartSec=240
+SyslogIdentifier=bixi-sensor-check
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

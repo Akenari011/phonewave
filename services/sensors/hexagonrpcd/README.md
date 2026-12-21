@@ -56,6 +56,36 @@ The tail can say more about the phone, under `hexagonrpcd/`:
 
 `sscregistrygen` links `json-c`, so the package depends on it.
 
+## What the DSP's missing-file warnings mean
+
+The sensor process opens a fixed superset of configuration files and
+optional helper libraries when it starts. A phone's vendor and odm
+partitions ship only what its hardware uses, so hexagonrpcd logs
+`Could not open /odm/etc/sensors/config/<name>.json: No such file or
+directory` and `Could not open <name>.so: No such file or directory` for
+files that are not on the phone at all. The drivers the phone has load
+fine; `stock-sensors` stages exactly what the partitions hold and does not
+invent the rest.
+
+On bixi the DSP asks for 23 `/odm/etc/sensors/config/*.json` files Xiaomi's
+odm does not ship. None is the config of a sensor bixi has: all the
+`sm8750_lsm6dsv_0`, `sm8750_ak991x_{0,1}`, `sm8750_tcs3720_fb`,
+`sm8750_spl07_0`, `sns_rotv`, `sns_gyro_cal`, `sns_mag_cal`,
+`sns_oem_hinge_angle` and `sns_flip_status` files are present. The missing
+names are optional or alternative configurations (heart rate, wrist
+pedometer, bring-to-ear, BLE camera `qsh_ble`, older CCD/AMD/tilt variants,
+legacy mag_cal/fmv). `oemconfig.so`, `sns_tppe.so`, `chre_qsh_shim.so` and
+`libeai_service.so`, and the `Unsupported method: 36` calls that precede
+some of them, are the DSP probing optional libraries it does not need.
+`Tried to open ... for writing` for the registry or the camera dump is the
+DSP asking to write to the read-only served tree, which is expected too.
+`services/sensors/steinerd/scripts/bixi-sensor-check.sh` compares the names
+the DSP asked for with the ODM's `json.lst` and the staged directory.
+
+A phone whose persist has no `sensors/registry/factory_data` (bixi does not)
+has no directory on `/mnt/vendor/persist/sensors/registry/factory_data` to
+stage, so proximity, ambient light and pressure come up on driver defaults.
+
 ## License
 
 GPL-3.0-or-later, as hexagonrpc.
