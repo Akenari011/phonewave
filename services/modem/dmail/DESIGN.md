@@ -97,7 +97,10 @@ dmail's cgroup and die with dmail, taking the modem down.
 The script turns remoteproc recovery and coredumps off, stopping a crashed
 modem first. Where the device tree gives the modem rmtfs memory it starts
 rmtfs, read-only on the phone's own EFS partitions, and tqftpserv, and waits
-until rmtfs serves. Then it starts the modem.
+until rmtfs serves. Where the device tree describes an IPA, it waits for the
+IPA driver to probe before starting the modem: on Kaanapali an IPA probe after
+the modem start reset the phone, and starting no modem without it leaves the
+cause in the journal. Then it starts the modem.
 
 Modem crash: QRTR reports the services gone, also while the modem is still
 coming up. With recovery off the kernel leaves a crashed modem's services

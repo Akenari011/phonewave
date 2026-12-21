@@ -96,10 +96,45 @@ remoteproc_wait() {
 	return 1
 }
 
+# The modem's data path and its GSI setup are on IPA. Where the device tree
+# describes one, IPA must have probed before the modem starts: on Kaanapali
+# (pudding) IPA coming up after a modem start reset the phone. Starting no
+# modem without it keeps the cause in dmail's journal; a device tree without
+# an IPA node starts as before.
+ipa_expected() {
+	local d
+
+	for d in /sys/firmware/devicetree/base/soc*/ipa@* /sys/firmware/devicetree/base/ipa@*; do
+		[[ -e $d ]] || continue
+		if [[ ! -e $d/status ]] || grep -qzx okay "$d/status"; then
+			return 0
+		fi
+	done
+	return 1
+}
+ipa_up() {
+	local p
+
+	for p in /sys/bus/platform/drivers/ipa/*.ipa; do
+		[[ -e $p ]] && return 0
+	done
+	return 1
+}
+
 state=$(<"$mss/state")
 case $state in
 running) ;;
 offline)
+	if ipa_expected; then
+		for _ in {1..75}; do
+			ipa_up && break
+			sleep 0.2
+		done
+		if ! ipa_up; then
+			echo "modem-setup: IPA is not up" >&2
+			exit 1
+		fi
+	fi
 	if [[ -n $adsp && $(<"$adsp/state") == running ]]; then
 		echo stop > "$adsp/state"
 		if ! remoteproc_wait "$adsp" offline; then
