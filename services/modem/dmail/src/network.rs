@@ -88,6 +88,38 @@ pub fn radio_technology(radio: u8) -> Technology {
     }
 }
 
+fn decode_plmn_name(mcc: u16, mnc: u16, raw: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(raw)
+        && !text.is_empty()
+        && !text.chars().any(|c| c.is_control() || c == '\u{fffd}')
+    {
+        return text.to_owned();
+    }
+    if mcc == 460 {
+        return match mnc {
+            0 | 2 | 4 | 7 | 8 => "中国移动",
+            1 | 6 | 9 => "中国联通",
+            3 | 5 | 11 => "中国电信",
+            15 => "中国广电",
+            _ => "China",
+        }
+        .to_owned();
+    }
+    if raw.len() >= 2 && raw.len().is_multiple_of(2) {
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        if let Ok(text) = String::from_utf16(&units)
+            && !text.is_empty()
+            && !text.chars().any(|c| c.is_control())
+        {
+            return text;
+        }
+    }
+    format!("{mcc}-{mnc:02}")
+}
+
 /// Serving System, from the response or the indication of the same id.
 pub fn parse_serving(msg: &Message) -> Result<Serving, Error> {
     let v = msg.tlv(0x01).ok_or(Error::Malformed("no serving system"))?;
@@ -105,7 +137,7 @@ pub fn parse_serving(msg: &Message) -> Result<Serving, Error> {
         let mcc = u16::from_le_bytes([*p.first()?, *p.get(1)?]);
         let mnc = u16::from_le_bytes([*p.get(2)?, *p.get(3)?]);
         let len = *p.get(4)? as usize;
-        let name = String::from_utf8_lossy(p.get(5..5 + len)?).into_owned();
+        let name = decode_plmn_name(mcc, mnc, p.get(5..5 + len)?);
         Some((mcc, mnc, name))
     });
     Ok(Serving {
@@ -125,9 +157,17 @@ pub async fn serving(nas: &Client) -> Result<Serving, Error> {
 pub fn parse_signal(msg: &Message) -> Option<u8> {
     let percent =
         |value: i32, low: i32, high: i32| ((value - low) * 100 / (high - low)).clamp(0, 100) as u8;
+    if let Some(nr) = msg.tlv(0x17).filter(|v| v.len() >= 2) {
+        let rsrp = i16::from_le_bytes([nr[0], nr[1]]);
+        if (-156..=-30).contains(&rsrp) {
+            return Some(percent(rsrp.into(), -140, -98));
+        }
+    }
     if let Some(lte) = msg.tlv(0x14).filter(|v| v.len() >= 4) {
         let rsrp = i16::from_le_bytes([lte[2], lte[3]]);
-        return Some(percent(rsrp.into(), -140, -98));
+        if (-156..=-30).contains(&rsrp) {
+            return Some(percent(rsrp.into(), -140, -98));
+        }
     }
     [0x13, 0x12]
         .iter()
