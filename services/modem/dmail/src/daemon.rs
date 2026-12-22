@@ -1294,7 +1294,7 @@ impl Life {
         let want = if self.ims != Registration::Off {
             (network::VOICE_CENTRIC, network::VOICE_PS_PREFERRED)
         } else {
-            (network::DATA_CENTRIC, network::VOICE_CS_PREFERRED)
+            (network::DATA_CENTRIC, network::VOICE_PS_PREFERRED)
         };
         match network::voice_preference(nas).await {
             Ok((Some(usage), Some(voice))) if (usage, voice) == want => {}
