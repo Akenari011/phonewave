@@ -551,7 +551,7 @@ async fn configure(m: &Modem, radio_enabled: bool) -> Result<(), (&'static str, 
             .map_err(|e| ("going low power", e))?;
     }
     // Until IMS registers: see DESIGN.md, Boot, step 4.
-    network::set_voice_preference(&m.nas, network::DATA_CENTRIC, network::VOICE_CS_PREFERRED)
+    network::set_voice_preference(&m.nas, network::DATA_CENTRIC, network::VOICE_PS_PREFERRED)
         .await
         .map_err(|e| ("voice preference", e))?;
     network::report_changes(&m.nas)
