@@ -53,9 +53,13 @@ const WDS_SET_IP_FAMILY: u16 = 0x4d;
 const QOS: u32 = 0x04;
 const QOS_BIND_MUX: u16 = 0x2b;
 const QOS_BIND_SUBSCRIPTION: u16 = 0x2d;
+const IMSA_GET_REGISTRATION_STATUS: u16 = 0x20;
 const IMSA_REGISTER_INDICATIONS: u16 = 0x22;
 const IMSA_REGISTRATION_CHANGED: u16 = 0x23;
+const IMSA_SERVICES_CHANGED: u16 = 0x24;
 const IMSA_BIND: u16 = 0x33;
+
+const IMSA_STATUS_REGISTERED: u32 = 2;
 
 /// The connection manager the modem looks for on this side.
 const DCM: u32 = 0x302;
@@ -99,6 +103,147 @@ impl Registration {
             Registration::Registered => "registered",
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ImsaRegInfo {
+    /// Extended u32 status (0=not_registered, 1=registering, 2=registered, 3=limited).
+    status: Option<u32>,
+    /// Legacy u8 flag (0=not_registered, 1=registered).
+    legacy: Option<u8>,
+    err_code: Option<u16>,
+    err_msg: Option<String>,
+    /// 0=WLAN, 1=WWAN, 2=IWLAN.
+    tech: Option<u32>,
+}
+
+impl ImsaRegInfo {
+    /// Prefers extended u32 status (`== 2`) when present; falls back to legacy u8 (`== 1`).
+    fn is_registered(&self) -> Option<bool> {
+        if let Some(st) = self.status {
+            Some(st == IMSA_STATUS_REGISTERED)
+        } else {
+            self.legacy.map(|v| v == 1)
+        }
+    }
+
+    fn summary(&self) -> String {
+        let status = match self.status {
+            Some(0) => "not_registered(0)".to_owned(),
+            Some(1) => "registering(1)".to_owned(),
+            Some(2) => "registered(2)".to_owned(),
+            Some(3) => "limited(3)".to_owned(),
+            Some(v) => format!("status({v})"),
+            None => match self.legacy {
+                Some(v) => format!("legacy({v})"),
+                None => "unknown".to_owned(),
+            },
+        };
+        let tech = match self.tech {
+            Some(0) => "WLAN",
+            Some(1) => "WWAN",
+            Some(2) => "IWLAN",
+            Some(_) => "other",
+            None => "-",
+        };
+        let mut s = format!("status={status} tech={tech}");
+        if let Some(code) = self.err_code {
+            s.push_str(&format!(" err_code={code}"));
+        }
+        if let Some(ref msg) = self.err_msg {
+            s.push_str(&format!(" err_msg={msg:?}"));
+        }
+        s
+    }
+}
+
+fn u16_tlv(msg: &Message, tag: u8) -> Option<u16> {
+    match msg.tlv(tag) {
+        Some(&[a, b]) => Some(u16::from_le_bytes([a, b])),
+        _ => None,
+    }
+}
+
+fn u32_tlv(msg: &Message, tag: u8) -> Option<u32> {
+    match msg.tlv(tag) {
+        Some(&[a, b, c, d]) => Some(u32::from_le_bytes([a, b, c, d])),
+        _ => None,
+    }
+}
+
+fn str_tlv(msg: &Message, tag: u8) -> Option<String> {
+    let raw = msg.tlv(tag)?;
+    let text = String::from_utf8_lossy(raw).trim_end_matches('\0').trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Parse IMSA Get Registration Status (0x0020) response:
+/// TLV 0x12 status (u32), 0x11 err_code (u16), 0x13 err_msg (string),
+/// 0x14 tech (u32), optional legacy 0x01 (u8).
+fn parse_registration_status(msg: &Message) -> ImsaRegInfo {
+    ImsaRegInfo {
+        status: u32_tlv(msg, 0x12),
+        legacy: msg.tlv(0x01).and_then(|v| (v.len() == 1).then_some(v[0])),
+        err_code: u16_tlv(msg, 0x11),
+        err_msg: str_tlv(msg, 0x13),
+        tech: u32_tlv(msg, 0x14),
+    }
+}
+
+/// Parse IMSA Registration Status Changed (0x0023) indication:
+/// TLV 0x11 status (u32), 0x10 err_code (u16), 0x12 err_msg (string),
+/// 0x13 tech (u32), optional legacy 0x01 (u8).
+fn parse_registration_changed(msg: &Message) -> ImsaRegInfo {
+    ImsaRegInfo {
+        status: u32_tlv(msg, 0x11),
+        legacy: msg.tlv(0x01).and_then(|v| (v.len() == 1).then_some(v[0])),
+        err_code: u16_tlv(msg, 0x10),
+        err_msg: str_tlv(msg, 0x12),
+        tech: u32_tlv(msg, 0x13),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImsaServicesInfo {
+    /// TLV 0x10: 0=no_service, 1=limited, 2=full.
+    sms: Option<u32>,
+    /// TLV 0x11: 0=no_service, 1=limited, 2=full.
+    voice: Option<u32>,
+    sms_tech: Option<u32>,
+    voice_tech: Option<u32>,
+}
+
+fn service_status_name(v: Option<u32>) -> &'static str {
+    match v {
+        Some(0) => "no_service",
+        Some(1) => "limited",
+        Some(2) => "full",
+        Some(_) => "other",
+        None => "-",
+    }
+}
+
+fn service_tech_name(v: Option<u32>) -> &'static str {
+    match v {
+        Some(0) => "WLAN",
+        Some(1) => "WWAN",
+        Some(2) => "IWLAN",
+        Some(_) => "other",
+        None => "-",
+    }
+}
+
+fn parse_services_changed(msg: &Message) -> ImsaServicesInfo {
+    ImsaServicesInfo {
+        sms: u32_tlv(msg, 0x10),
+        voice: u32_tlv(msg, 0x11),
+        sms_tech: u32_tlv(msg, 0x13),
+        voice_tech: u32_tlv(msg, 0x14),
+    }
+}
+
+fn format_hex_compact(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Runs VoLTE for one life of the modem, from the start again a minute after
@@ -419,12 +564,23 @@ impl<'a> Ims<'a> {
         )
         .await
         .map_err(qmi("IMSA bind"))?;
-        imsa.call(
-            Message::request(IMSA_REGISTER_INDICATIONS).with(0x10, [1]),
-            TIMEOUT,
-        )
-        .await
-        .map_err(qmi("IMSA indications"))?;
+        if let Err(e) = imsa
+            .call(
+                Message::request(IMSA_REGISTER_INDICATIONS)
+                    .with(0x10, [1])
+                    .with(0x11, [1]),
+                TIMEOUT,
+            )
+            .await
+        {
+            log(format!("IMSA indications (reg+svc) failed: {e}; retrying reg only"));
+            imsa.call(
+                Message::request(IMSA_REGISTER_INDICATIONS).with(0x10, [1]),
+                TIMEOUT,
+            )
+            .await
+            .map_err(qmi("IMSA indications"))?;
+        }
         let nas = client(service::NAS, "NAS").await?;
         network::report_rejects(&nas)
             .await
@@ -495,6 +651,22 @@ impl<'a> Ims<'a> {
         let mut dcm_buf = vec![0u8; 65536];
         let mut udp_buf = vec![0u8; 4096];
         let mut attempt = Attempt::start();
+        match self
+            .imsa
+            .call(Message::request(IMSA_GET_REGISTRATION_STATUS), TIMEOUT)
+            .await
+        {
+            Ok(reply) => {
+                let info = parse_registration_status(&reply);
+                log(format!("IMSA initial: {}", info.summary()));
+                if let Some(up) = info.is_registered()
+                    && let Some(r) = attempt.registered(up)
+                {
+                    report(r);
+                }
+            }
+            Err(e) => log(format!("IMSA initial status query failed: {e}")),
+        }
         loop {
             let turn = {
                 let dcm = async {
@@ -568,16 +740,34 @@ impl<'a> Ims<'a> {
                         .map(|k| u32::from_le_bytes(k.try_into().unwrap()));
                     if kind == Some(HELLO_REPLY) {
                         self.send_properties().await?;
+                    } else {
+                        log(format!("handshake UDP kind={kind:?} ({n} bytes)"));
                     }
                 }
-                Turn::Imsa(msg) => {
-                    if msg.id == IMSA_REGISTRATION_CHANGED
-                        && let Some(&[now]) = msg.tlv(0x01)
-                        && let Some(r) = attempt.registered(now == 1)
-                    {
-                        report(r);
+                Turn::Imsa(msg) => match msg.id {
+                    IMSA_REGISTRATION_CHANGED => {
+                        let info = parse_registration_changed(&msg);
+                        log(format!("IMSA reg ind: {}", info.summary()));
+                        if let Some(up) = info.is_registered()
+                            && let Some(r) = attempt.registered(up)
+                        {
+                            report(r);
+                        }
                     }
-                }
+                    IMSA_SERVICES_CHANGED => {
+                        let svc = parse_services_changed(&msg);
+                        log(format!(
+                            "IMSA svc ind: voice={}({}) sms={}({})",
+                            service_status_name(svc.voice),
+                            service_tech_name(svc.voice_tech),
+                            service_status_name(svc.sms),
+                            service_tech_name(svc.sms_tech),
+                        ));
+                    }
+                    other => {
+                        log(format!("IMSA ind {other:#06x}"));
+                    }
+                },
                 Turn::Nas(msg) => {
                     if msg.id == network::NETWORK_REJECT
                         && let Some(r) = network::parse_reject(&msg)
@@ -635,9 +825,18 @@ impl<'a> Ims<'a> {
                 } else {
                     Err(format!("no bearer for APN {apn:?}"))
                 };
+                let tok_hex = format_hex_compact(&token);
+                log(format!(
+                    "DCM activate: txn={} apn={apn:?} token={tok_hex}",
+                    msg.txn
+                ));
                 match started {
                     Ok(address) => {
-                        log(format!("IMS bearer up, {address}"));
+                        let family = if address.is_ipv6() { "IPv6" } else { "IPv4" };
+                        let handle = self.bearer.as_ref().map_or(0, |b| b.handle);
+                        log(format!(
+                            "IMS bearer up, {address} (apn={apn:?} family={family} token={tok_hex} handle={handle:#x})"
+                        ));
                         let reply = answer(&msg, DCM_OK)
                             .with(0x10, [DCM_BEARER])
                             .with(0x11, token.clone())
@@ -646,7 +845,9 @@ impl<'a> Ims<'a> {
                         self.indicate(&token, Some(address)).await
                     }
                     Err(e) => {
-                        log(format!("refusing a bearer: {e}"));
+                        log(format!(
+                            "refusing a bearer (apn={apn:?} token={tok_hex}): {e}"
+                        ));
                         self.reply(answer(&msg, DCM_FAILED), from).await
                     }
                 }
@@ -668,6 +869,10 @@ impl<'a> Ims<'a> {
             DCM_LINK_ADDRESS => {
                 self.reply(answer(&msg, DCM_OK), from).await?;
                 if let Some(end) = parse_link_address(&msg) {
+                    log(format!(
+                        "DCM link address: port={} id={} (sending hello)",
+                        end.port, end.id
+                    ));
                     // Step 3: the handshake.
                     let to = SocketAddrV6::new(end.address, end.port, 0, self.index);
                     self.udp
@@ -675,6 +880,8 @@ impl<'a> Ims<'a> {
                         .await
                         .map_err(|e| format!("handshake: {e}"))?;
                     self.handshake = Some(end);
+                } else {
+                    log("DCM link address: unparseable TLV");
                 }
                 Ok(())
             }
@@ -705,6 +912,11 @@ impl<'a> Ims<'a> {
     /// IPv4 on its IMS profile (nx809j, 2026-11-02).
     async fn start_bearer(&mut self, token: Vec<u8>) -> Result<IpAddr, String> {
         if let Some(old) = self.bearer.take() {
+            log(format!(
+                "stopping previous bearer (handle={:#x} token={})",
+                old.handle,
+                format_hex_compact(&old.token)
+            ));
             let _ = data::stop(&old.wds, old.handle).await;
         }
         let mut refused = Vec::new();
@@ -843,5 +1055,56 @@ mod tests {
         let down = bearer_indication(4, &[1, 2, 3, 4], None);
         assert_eq!(down.tlv(0x02), Some(&DCM_DOWN[..]));
         assert_eq!(down.tlv(0x11), None);
+    }
+
+    #[test]
+    fn parses_imsa_registration_extended_and_legacy() {
+        // 0x0023 extended TLV 0x11=2 (registered) takes precedence over legacy 0x01=0.
+        let ind_reg = Message::request(IMSA_REGISTRATION_CHANGED)
+            .with(0x01, [0u8])
+            .with(0x11, 2u32.to_le_bytes())
+            .with(0x13, 1u32.to_le_bytes());
+        let info = parse_registration_changed(&ind_reg);
+        assert_eq!(info.is_registered(), Some(true));
+        assert!(info.summary().contains("registered(2)"));
+        assert!(info.summary().contains("WWAN"));
+
+        // 0x0023 error code + message with status=0 (not registered).
+        let ind_err = Message::request(IMSA_REGISTRATION_CHANGED)
+            .with(0x11, 0u32.to_le_bytes())
+            .with(0x10, 403u16.to_le_bytes())
+            .with(0x12, b"Forbidden\0");
+        let e = parse_registration_changed(&ind_err);
+        assert_eq!(e.is_registered(), Some(false));
+        assert!(e.summary().contains("err_code=403"));
+        assert!(e.summary().contains("Forbidden"));
+
+        // 0x0023 legacy-only fallback TLV 0x01=1.
+        let ind_leg = Message::request(IMSA_REGISTRATION_CHANGED).with(0x01, [1u8]);
+        assert_eq!(parse_registration_changed(&ind_leg).is_registered(), Some(true));
+
+        // 0x0020 response uses swapped TLVs: 0x12=status, 0x11=err_code, 0x13=err_msg, 0x14=tech.
+        let resp = Message::request(IMSA_GET_REGISTRATION_STATUS)
+            .with(0x12, 2u32.to_le_bytes())
+            .with(0x11, 0u16.to_le_bytes())
+            .with(0x14, 1u32.to_le_bytes());
+        let r = parse_registration_status(&resp);
+        assert_eq!(r.is_registered(), Some(true));
+        assert_eq!(r.tech, Some(1));
+    }
+
+    #[test]
+    fn parses_imsa_services_changed() {
+        let ind = Message::request(IMSA_SERVICES_CHANGED)
+            .with(0x10, 2u32.to_le_bytes())
+            .with(0x11, 2u32.to_le_bytes())
+            .with(0x13, 1u32.to_le_bytes())
+            .with(0x14, 1u32.to_le_bytes());
+        let svc = parse_services_changed(&ind);
+        assert_eq!(service_status_name(svc.voice), "full");
+        assert_eq!(service_status_name(svc.sms), "full");
+        assert_eq!(service_tech_name(svc.voice_tech), "WWAN");
+        assert_eq!(service_status_name(Some(1)), "limited");
+        assert_eq!(service_status_name(Some(0)), "no_service");
     }
 }
