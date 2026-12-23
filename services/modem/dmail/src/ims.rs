@@ -44,6 +44,9 @@ const BEARER_APN: &str = "ims";
 /// The modem profile the bearer runs on.
 const BEARER_PROFILE: u8 = 2;
 const NO_PROFILE: u8 = 0xff;
+/// WDS's verbose end reason kind "internal" and its invalid profile id reason.
+const VERBOSE_INTERNAL: u16 = 2;
+const VERBOSE_INVALID_PROFILE_ID: u16 = 235;
 
 const SUBSCRIPTION_NONE: u32 = 0xff;
 const IPV4: u8 = 4;
@@ -474,6 +477,31 @@ async fn start(wds: &Client, msg: Message) -> Result<u32, Error> {
         Some(&[a, b, c, d]) => Ok(u32::from_le_bytes([a, b, c, d])),
         _ => Err(Error::Malformed("no session handle")),
     }
+}
+
+/// The usual WDS Start: the bearer's modem profile, IPv6 or IPv4.
+fn start_profile_msg(family: u8) -> Message {
+    Message::request(WDS_START_NETWORK)
+        .with(0x19, [family])
+        .with(0x31, [BEARER_PROFILE])
+        .with(0x32, [NO_PROFILE])
+        .with(0x35, [CALL_EMBEDDED])
+}
+
+/// WDS Start by APN: the one retry when the profile id is invalid.
+fn start_apn_msg(family: u8) -> Message {
+    Message::request(WDS_START_NETWORK)
+        .with(0x14, BEARER_APN.as_bytes())
+        .with(0x19, [family])
+        .with(0x35, [CALL_EMBEDDED])
+}
+
+/// Whether a WDS Start reply is the explicit invalid profile id failure
+/// (verbose end reason type internal 2, reason 235): only then is the APN
+/// retry allowed.
+fn invalid_profile_id(reply: &Message) -> bool {
+    reply.result().is_err()
+        && data::end_reason(reply).verbose == Some((VERBOSE_INTERNAL, VERBOSE_INVALID_PROFILE_ID))
 }
 
 /// rmnet_ims0, removed however the run ends.
@@ -956,10 +984,10 @@ impl<'a> Ims<'a> {
                     tlv_shapes(&msg)
                 ));
                 match started {
-                    Ok((handle, mux, address)) => {
+                    Ok((handle, mux, address, mode)) => {
                         let family = if address.is_ipv6() { "IPv6" } else { "IPv4" };
                         log(format!(
-                            "IMS bearer up, {address} (apn={apn:?} family={family} req_id={tok_hex} mux={mux} handle={handle:#x} active={})",
+                            "IMS bearer up (apn={apn:?} family={family} mode={mode} req_id={tok_hex} mux={mux} handle={handle:#x} active={})",
                             self.bearers.len()
                         ));
                         let reply = answer(&msg, DCM_OK)
@@ -1048,7 +1076,7 @@ impl<'a> Ims<'a> {
         };
         send.await.map_err(|e| format!("handshake: {e}"))?;
         self.properties_sent = true;
-        log("handshake done");
+        log("properties sent");
         Ok(())
     }
 
@@ -1056,7 +1084,7 @@ impl<'a> Ims<'a> {
     /// Replaces an existing bearer only when `token` matches; distinct `req_id`
     /// bearers stay alive concurrently. IPv6 first: Iliad refuses IPv4 on its
     /// IMS profile (nx809j, 2026-11-02).
-    async fn start_bearer(&mut self, token: Vec<u8>) -> Result<(u32, u8, IpAddr), String> {
+    async fn start_bearer(&mut self, token: Vec<u8>) -> Result<(u32, u8, IpAddr, &'static str), String> {
         if let Some(old) = self.take_bearer(&token) {
             log(format!(
                 "replacing same-req_id bearer (handle={:#x} mux={} req_id={})",
@@ -1078,15 +1106,21 @@ impl<'a> Ims<'a> {
                 family,
             )
             .await?;
-            let msg = Message::request(WDS_START_NETWORK)
-                .with(0x19, [family])
-                .with(0x31, [BEARER_PROFILE])
-                .with(0x32, [NO_PROFILE])
-                .with(0x35, [CALL_EMBEDDED]);
-            let reply = wds
-                .request(msg, START_TIMEOUT)
+            let mut mode = "profile";
+            let mut reply = wds
+                .request(start_profile_msg(family), START_TIMEOUT)
                 .await
                 .map_err(|e| e.to_string())?;
+            if invalid_profile_id(&reply) {
+                log(format!(
+                    "IMS bearer mux={mux} IPv{family} profile invalid (verbose internal 235), retrying with APN"
+                ));
+                mode = "apn";
+                reply = wds
+                    .request(start_apn_msg(family), START_TIMEOUT)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
             let handle = match (reply.result(), reply.tlv(0x01)) {
                 (Ok(()), Some(&[a, b, c, d])) => u32::from_le_bytes([a, b, c, d]),
                 (result, _) => {
@@ -1094,8 +1128,10 @@ impl<'a> Ims<'a> {
                         .err()
                         .unwrap_or(Error::Malformed("no session handle"));
                     let why = data::end_reason(&reply);
-                    log(format!("IMS bearer mux={mux} IPv{family} refused: {e}, {why}"));
-                    refused.push(format!("IPv{family}: {e}, {why}"));
+                    log(format!(
+                        "IMS bearer mux={mux} IPv{family} refused (mode={mode}): {e}, {why}"
+                    ));
+                    refused.push(format!("IPv{family} ({mode}): {e}, {why}"));
                     continue;
                 }
             };
@@ -1107,7 +1143,7 @@ impl<'a> Ims<'a> {
                         token,
                         mux,
                     });
-                    return Ok((handle, mux, address));
+                    return Ok((handle, mux, address, mode));
                 }
                 Err(e) => {
                     let _ = data::stop(&wds, handle).await;
@@ -1317,5 +1353,49 @@ mod tests {
         // Re-allocating after removing 64000000 reuses mux 5 while 65000000 keeps mux 3.
         let used: Vec<u8> = items.iter().map(|(_, m)| *m).collect();
         assert_eq!(alloc_bearer_mux(&used), Some(5));
+    }
+
+    #[test]
+    fn retries_with_apn_only_on_explicit_invalid_profile_id() {
+        let invalid = Message::request(WDS_START_NETWORK)
+            .with(0x02, [1, 0, 0x0e, 0])
+            .with(0x11, [2, 0, 235, 0]);
+        assert!(invalid_profile_id(&invalid));
+        assert_eq!(data::end_reason(&invalid).to_string(), "internal 235");
+
+        let other_verbose = Message::request(WDS_START_NETWORK)
+            .with(0x02, [1, 0, 0x0e, 0])
+            .with(0x11, [2, 0, 214, 0]);
+        assert!(!invalid_profile_id(&other_verbose));
+        let other_kind = Message::request(WDS_START_NETWORK)
+            .with(0x02, [1, 0, 0x0e, 0])
+            .with(0x11, [3, 0, 235, 0]);
+        assert!(!invalid_profile_id(&other_kind));
+
+        let successful = Message::request(WDS_START_NETWORK)
+            .with(0x02, [0, 0, 0, 0])
+            .with(0x11, [2, 0, 235, 0]);
+        assert!(!invalid_profile_id(&successful));
+        assert!(!invalid_profile_id(&Message::request(WDS_START_NETWORK)));
+    }
+
+    #[test]
+    fn wds_start_stays_profile_first_and_retries_apn_without_profile_tlvs() {
+        let profile = start_profile_msg(IPV6);
+        assert_eq!(profile.id, WDS_START_NETWORK);
+        assert_eq!(profile.tlv(0x19), Some(&[IPV6][..]));
+        assert_eq!(profile.tlv(0x31), Some(&[BEARER_PROFILE][..]));
+        assert_eq!(profile.tlv(0x32), Some(&[NO_PROFILE][..]));
+        assert_eq!(profile.tlv(0x35), Some(&[CALL_EMBEDDED][..]));
+        assert_eq!(profile.tlv(0x14), None);
+
+        let apn = start_apn_msg(IPV4);
+        assert_eq!(apn.id, WDS_START_NETWORK);
+        assert_eq!(apn.tlv(0x14), Some(&b"ims"[..]));
+        assert_eq!(apn.tlv(0x19), Some(&[IPV4][..]));
+        assert_eq!(apn.tlv(0x35), Some(&[CALL_EMBEDDED][..]));
+        assert_eq!(apn.tlv(0x31), None);
+        assert_eq!(apn.tlv(0x32), None);
+        assert_eq!(apn.tlv(0x34), None);
     }
 }
