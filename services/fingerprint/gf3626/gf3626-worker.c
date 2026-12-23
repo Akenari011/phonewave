@@ -749,6 +749,11 @@ static int gf_ensure_init(struct gf_ctx *g)
 	int st = -EIO;
 	for (int attempt = 0; attempt < 4; attempt++) {
 		memset(detect, 0, sizeof(detect));
+#ifdef GF3626_QTEE
+		/* Stock gf_hal_open writes the detect-mode selector 4, then falls
+		 * back 3, 2, 1 across its four DETECT_SENSOR attempts. */
+		detect[GF_DETECT_MODE_OFF] = (uint8_t)(4 - attempt);
+#endif
 		st = gf_invoke(g, GF_CMD_DETECT_SENSOR, detect, sizeof(detect));
 		if (st == 0)
 			break;

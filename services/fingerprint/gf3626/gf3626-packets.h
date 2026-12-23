@@ -146,6 +146,45 @@
 #define GF_MODEL_MISTOUCH_WORDS		0x12321u
 #define GF_MODEL_MISTOUCH_BYTES		0x48c84u
 
+#ifdef GF3626_QTEE
+/* QTEE (gfbixi) Milan TA wire differences verified against bixi's stock
+ * libgf_hal.so (gf_hal_open, gf_hal_reinit, gf_hal_common_* and the Milan
+ * ops table / gf_hal_milan_function_customize). GF_TA_HDR_SIZE is still
+ * 0x60 and all command body offsets below remain relative to payload start.
+ * Non-QTEE (Beanpod) builds keep every value above unchanged. */
+
+/* Payload length overrides (gf_ca_invoke_command w3 argument). */
+#undef GF_LEN_DETECT_SENSOR
+#define GF_LEN_DETECT_SENSOR		0x210u	/* stock 0x1cbac: 0x210 */
+#undef GF_LEN_INIT_FINISHED
+#define GF_LEN_INIT_FINISHED		0x68u	/* stock 0x20814: 0x68, flag @ +0x64 */
+#undef GF_LEN_SET_ACTIVE_GROUP
+#define GF_LEN_SET_ACTIVE_GROUP		0x264u	/* stock 0x21bc4: 0x264, gid @ +0x60, name @ +0x64 */
+#undef GF_LEN_IRQ
+#define GF_LEN_IRQ			0xd058u	/* stock 0x4128c: 0xd058 */
+
+/* DETECT_SENSOR config block starts at GF_DETECT_CFG_OFF (0x60); stock copies
+ * 0x1a8 (424) bytes into g_hal_config. These offsets are within that 0x1a8 block:
+ * - mistouch enable (u32): g_hal_config + 372, hal_milan_init_model @ 0x3e8fc
+ * - post_init input byte (u8): g_hal_config + 404, 0x455 builder @ 0x42884
+ * - ASP enable (u8): g_hal_config + 405, hal_milan_init_model @ 0x3e748
+ * - ASP weight variant selector (u8): g_hal_config + 421, @ 0x3e788
+ */
+#undef GF_CFG_MISTOUCH_OFF
+#define GF_CFG_MISTOUCH_OFF		372u
+#undef GF_CFG_MT_FLAG_OFF
+#define GF_CFG_MT_FLAG_OFF		404u
+#undef GF_CFG_ASP_ENABLE_OFF
+#define GF_CFG_ASP_ENABLE_OFF		405u
+#undef GF_CFG_ASP_TYPE_B_OFF
+#define GF_CFG_ASP_TYPE_B_OFF		421u
+
+/* Input byte immediately after the 0x1a8-byte config block (0x60 + 0x1a8 = 0x208).
+ * gf_hal_open writes 4 first, then retries 3, 2, 1 after reset_chip on failure
+ * (0x1cb9c, 0x1cbe8, 0x1cc60, 0x1ccd8). */
+#define GF_DETECT_MODE_OFF		0x208u
+#endif /* GF3626_QTEE */
+
 static inline void gf_put32(uint8_t *p, uint32_t v)
 {
 	memcpy(p, &v, 4);
