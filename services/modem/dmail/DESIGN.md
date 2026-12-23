@@ -50,11 +50,13 @@ needs it, the rmnet link needs CAP_NET_ADMIN, and it opens QRTR sockets.
 2. dmail waits for the QRTR services it uses: DMS, UIM, NAS, WDS, WMS, DPM,
    WDA, Voice. Not all of them within 30 s: `failed`.
 3. DMS: operating mode online.
-4. NAS: usage data-centric, voice over 2G/3G preferred, until the modem
-   restarts. The carrier profile the modem picks (Iliad's VoLTE one on aston)
-   makes it voice-centric with VoLTE preferred. While IMS is not running, the
-   network then rejects packet service with cause 7 about a minute after each
-   LTE attach. Data-centric it stays attached (aston, 2026-10-21). The profile
+4. NAS: usage data-centric, voice over PS preferred, until the modem
+   restarts. PS preferred keeps the modem from leaving 5G SA/NSA for a
+   circuit-switched voice domain (bixi, 2026-12-22). The carrier profile the
+   modem picks (Iliad's VoLTE one on aston) makes it voice-centric with VoLTE
+   preferred. While IMS is not running, the network then rejects packet
+   service with cause 7 about a minute after each LTE attach. Data-centric it
+   stays attached (aston, 2026-10-21). The profile
    loads only once the SIM opens, after the PIN, and sets VoLTE preferred
    again, so dmail follows NAS selection preference indications and sets
    data-centric whenever the modem changes it. With the profile's setting a
@@ -114,8 +116,8 @@ until the services come back. Coredumps stay off.
 
 ## Network type
 
-From the NAS system info indication, read once at start. Signal from signal
-info with thresholds, not polling.
+From NAS serving system and system info indications, plus the system info
+read at start. Signal from signal info with thresholds, not polling.
 
 | Shows | When |
 |---|---|
@@ -128,6 +130,16 @@ info with thresholds, not polling.
 `5g` on LTE follows Android: it shows while the cell offers the leg, idle or
 not. System Info says so: EUTRA with NR5G availability (TLV 0x4e) set, DCNR
 restriction (0x4f) not set. The leg itself joins only while data moves.
+
+System Info indications are registered as well, so a change in NR5G
+availability or DCNR restriction shows while the serving cell stays the same
+LTE cell. The display rule stays as above: only an explicit DCNR restriction
+(0x4f is 1) hides the leg. A missing or malformed 0x4e is unknown, not an
+explicit "no NR5G"; a missing or malformed 0x4f is unknown DCNR, not
+"unrestricted"; a failed System Info read is unknown too. Network log lines
+carry the serving radios and that state (for example `radios: LTE; NR5G NSA
+offered, DCNR restricted` or `radios: LTE; NR5G state unknown`), so a real
+fallback reads differently from a restriction or an unknown state.
 
 Signal is 0–100, from RSRP on LTE and NR, RSSI on 2G and 3G.
 
@@ -357,9 +369,9 @@ preferred: data-centric it never asked for the bearer (nx809j, 2026-11-02).
 So VoLTE is preferred while IMS is registered and during an attempt to
 register: 10 minutes from the start, and again whenever registration drops.
 An attempt ends early when the network refuses packet service (causes 7, 8,
-14). After an attempt that failed, the modem is data-centric with 2G/3G
-preferred (Boot, step 4) and dmail tries again 10 minutes later, then 20, 40
-and every 60. From a fresh start the modem asked for the bearer at once and
+14). After an attempt that failed, the modem is data-centric with PS preferred
+(Boot, step 4) and dmail tries again 10 minutes later, then 20, 40 and every
+60. From a fresh start the modem asked for the bearer at once and
 registered 0.6 s after it came up. After a refused bearer or a dmail restart
 it waited 2, 3, then 5 minutes, longer each time. VoLTE preferred while it
 waited drew no reject.

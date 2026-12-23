@@ -193,11 +193,13 @@ async fn status() -> Result {
 
     let nas = client(service::NAS).await?;
     let s = network::serving(&nas).await?;
-    let technology = network::shown_technology(&nas, &s).await?;
-    println!("network: {}", network_line(&s, technology));
+    let shown = network::shown_network(&nas, &s).await?;
+    println!("network: {}", network_line(&s, shown));
     let (usage, voice) = network::voice_preference(&nas).await?;
     println!(
-        "usage {usage:?} (1 voice, 2 data centric), voice domain {voice:?} (2 cs, 3 ps preferred)"
+        "voice preference: {}, {} (usage {usage:?}, voice domain {voice:?})",
+        network::usage_name(usage),
+        network::voice_domain_name(voice),
     );
     if let Some((mcc, mnc, name)) = &s.plmn {
         println!("operator: {name} ({mcc}-{mnc:02})");
@@ -212,16 +214,18 @@ async fn status() -> Result {
     Ok(())
 }
 
-fn network_line(s: &network::Serving, technology: network::Technology) -> String {
+fn network_line(s: &network::Serving, shown: network::Shown) -> String {
     format!(
-        "{}, {}, packet {}",
+        "{}, {}, packet {} (radios: {}; {})",
         registration(s.registration),
-        technology.as_str(),
+        shown.technology.as_str(),
         if s.packet_attached() {
             "attached"
         } else {
             "detached"
-        }
+        },
+        network::radio_names(&s.radios),
+        shown.detail(),
     )
 }
 
@@ -229,6 +233,7 @@ fn network_line(s: &network::Serving, technology: network::Technology) -> String
 async fn watch() -> Result {
     let nas = client(service::NAS).await?;
     network::report_rejects(&nas).await?;
+    network::report_system_info(&nas).await?;
     let stamp = || {
         let t = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -239,7 +244,7 @@ async fn watch() -> Result {
     let mut last = String::new();
     loop {
         let s = network::serving(&nas).await?;
-        let line = network_line(&s, network::shown_technology(&nas, &s).await?);
+        let line = network_line(&s, network::shown_network(&nas, &s).await?);
         if line != last {
             let reject = network::sim_reject_state(&nas).await?;
             println!("{} {line}, sim reject state {reject:?}", stamp());
@@ -259,18 +264,19 @@ async fn watch() -> Result {
     }
 }
 
-/// VoLTE on: voice centric, voice over LTE preferred. Off: data centric,
-/// voice over 2G/3G preferred. Lasts until the modem restarts.
+/// VoLTE on: voice centric, voice over PS preferred. Off: data centric, PS
+/// preferred, what dmail keeps while IMS is off. Lasts until the modem
+/// restarts.
 async fn volte(on: bool) -> Result {
     let nas = client(service::NAS).await?;
-    let (usage, voice) = if on {
-        (network::VOICE_CENTRIC, network::VOICE_PS_PREFERRED)
-    } else {
-        (network::DATA_CENTRIC, network::VOICE_CS_PREFERRED)
-    };
+    let (usage, voice) = network::wanted_voice_preference(on);
     network::set_voice_preference(&nas, usage, voice).await?;
     let (usage, voice) = network::voice_preference(&nas).await?;
-    println!("usage {usage:?}, voice domain {voice:?}");
+    println!(
+        "voice preference: {}, {} (usage {usage:?}, voice domain {voice:?})",
+        network::usage_name(usage),
+        network::voice_domain_name(voice),
+    );
     Ok(())
 }
 

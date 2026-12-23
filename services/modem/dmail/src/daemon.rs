@@ -401,6 +401,7 @@ impl Daemon<'_> {
             dns_default: None,
             calls: Vec::new(),
             ims: Registration::Off,
+            shown: None,
             gnss: None,
             events,
             _tasks: tasks,
@@ -551,9 +552,15 @@ async fn configure(m: &Modem, radio_enabled: bool) -> Result<(), (&'static str, 
             .map_err(|e| ("going low power", e))?;
     }
     // Until IMS registers: see DESIGN.md, Boot, step 4.
-    network::set_voice_preference(&m.nas, network::DATA_CENTRIC, network::VOICE_PS_PREFERRED)
+    let (usage, voice) = network::wanted_voice_preference(false);
+    network::set_voice_preference(&m.nas, usage, voice)
         .await
         .map_err(|e| ("voice preference", e))?;
+    log(format!(
+        "voice preference: {}, {} (until power cycle)",
+        network::usage_name(Some(usage)),
+        network::voice_domain_name(Some(voice)),
+    ));
     network::report_changes(&m.nas)
         .await
         .map_err(|e| ("NAS indications", e))?;
@@ -975,6 +982,9 @@ struct Life {
     /// The modem's calls.
     calls: Vec<Tracked>,
     ims: Registration,
+    /// The network type last published, to log changes in the serving radios
+    /// or NR5G state even when Modem1.Technology stays the same.
+    shown: Option<network::Shown>,
     /// The modem's GNSS engine, if it has one.
     gnss: Option<Gnss>,
     events: Sender<Event>,
@@ -1060,6 +1070,14 @@ async fn refresh_xtra(addr: Addr, dir: PathBuf) -> Result<Option<String>, String
         "{source}, {} KiB{covered}",
         data.len() / 1024
     )))
+}
+
+/// Whether the shown network type differs from the Modem1.Technology last
+/// published, so the signal is read again. It compares with the published
+/// technology, not with the last `shown` snapshot: the radio-off path sets
+/// Modem1.Technology to "none" (signal 0) without clearing that snapshot.
+fn radio_changed(technology: &str, published: &str) -> bool {
+    technology != published
 }
 
 impl Life {
@@ -1184,21 +1202,22 @@ impl Life {
             props.roaming = false;
             props.attached = false;
             self.attached = false;
+            self.shown = None;
             d.publish_modem(props);
             return;
         }
         match network::serving(&self.m.nas).await {
             Ok(s) => {
-                let technology = match network::shown_technology(&self.m.nas, &s).await {
-                    Ok(technology) => technology,
+                let shown = match network::shown_network(&self.m.nas, &s).await {
+                    Ok(shown) => shown,
                     Err(e) => {
                         log(format!("system info: {e}"));
-                        s.technology()
+                        network::shown_from(&s, None)
                     }
-                }
-                .as_str();
-                let radio_changed = technology != props.technology;
+                };
+                let technology = shown.technology.as_str();
                 let was = (props.state.clone(), props.technology.clone(), self.attached);
+                let radio_changed = radio_changed(technology, &props.technology);
                 props.technology = technology.into();
                 props.operator = match &s.plmn {
                     Some((_, _, name)) if s.registered() => name.clone(),
@@ -1221,13 +1240,12 @@ impl Life {
                 }
                 self.attached = attached;
                 props.attached = attached;
-                if was != (props.state.clone(), technology.into(), attached) {
-                    let packet = if attached { "attached" } else { "detached" };
-                    log(format!(
-                        "network: {}, {technology}, packet service {packet}",
-                        props.state
-                    ));
+                if was != (props.state.clone(), technology.into(), attached)
+                    || self.shown.is_some_and(|old| old != shown)
+                {
+                    log(network::log_line(&props.state, attached, &s, shown));
                 }
+                self.shown = Some(shown);
                 if radio_changed {
                     props.signal = match network::signal(&self.m.nas).await {
                         Ok(signal) => signal.unwrap_or(0),
@@ -1285,22 +1303,24 @@ impl Life {
         }
     }
 
-    /// VoLTE preferred while IMS is registered or trying to, 2G/3G the rest
-    /// of the time. The carrier profile loads once the SIM opens and sets
-    /// VoLTE preferred whatever IMS does: see DESIGN.md, Boot, step 4, and
-    /// VoLTE.
+    /// VoLTE preferred while IMS is registered or trying to; data-centric
+    /// otherwise, with PS voice preferred either way so the modem does not
+    /// leave 5G SA/NSA for a circuit-switched voice domain (bixi, 2026-12-22).
+    /// The carrier profile loads once the SIM opens and sets its own
+    /// preference; dmail follows selection preference indications and puts
+    /// this back. See DESIGN.md, Boot, step 4, and VoLTE.
     async fn hold_voice_preference(&self) {
         let nas = &self.m.nas;
-        let want = if self.ims != Registration::Off {
-            (network::VOICE_CENTRIC, network::VOICE_PS_PREFERRED)
-        } else {
-            (network::DATA_CENTRIC, network::VOICE_PS_PREFERRED)
-        };
+        let want = network::wanted_voice_preference(self.ims != Registration::Off);
         match network::voice_preference(nas).await {
-            Ok((Some(usage), Some(voice))) if (usage, voice) == want => {}
+            Ok((usage, voice)) if (usage, voice) == (Some(want.0), Some(want.1)) => {}
             Ok((usage, voice)) => {
                 log(format!(
-                    "voice preference was usage {usage:?}, voice domain {voice:?}; setting {want:?}"
+                    "voice preference was {}, {}; setting {}, {}",
+                    network::usage_name(usage),
+                    network::voice_domain_name(voice),
+                    network::usage_name(Some(want.0)),
+                    network::voice_domain_name(Some(want.1)),
                 ));
                 if let Err(e) = network::set_voice_preference(nas, want.0, want.1).await {
                     log(format!("voice preference: {e}"));
@@ -2426,5 +2446,29 @@ mod tests {
         drop(cancel);
         assert!(!waiter.join().unwrap());
         std::fs::remove_file(&state).unwrap();
+    }
+
+    #[test]
+    fn radio_power_cycle_with_the_same_technology_reads_the_signal_again() {
+        // Radio off sets Modem1.Technology to "none" and the signal to 0,
+        // but leaves the last Shown snapshot in place. Coming back on with
+        // the same type must still read the signal again: the comparison is
+        // with Modem1.Technology, not with the old snapshot.
+        let serving = network::Serving {
+            registration: 1,
+            packet: 1,
+            radios: vec![12], // NR5G
+            roaming: None,
+            plmn: None,
+        };
+        let shown = network::shown_from(&serving, None);
+        assert_eq!(shown.technology.as_str(), "5g");
+
+        // The old snapshot equals the new one, so comparing snapshots would
+        // call the network unchanged and never read the signal (0 after off).
+        assert_eq!(shown, network::shown_from(&serving, None));
+        // The judgment the daemon uses compares with the published type.
+        assert!(radio_changed(shown.technology.as_str(), "none"));
+        assert!(!radio_changed(shown.technology.as_str(), "5g"));
     }
 }

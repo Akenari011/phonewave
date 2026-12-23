@@ -88,6 +88,35 @@ pub fn radio_technology(radio: u8) -> Technology {
     }
 }
 
+/// The name of one QMI radio interface, for logs.
+pub fn radio_name(radio: u8) -> &'static str {
+    match radio {
+        RADIO_GSM => "GSM",
+        RADIO_UMTS => "UMTS",
+        RADIO_LTE => "LTE",
+        RADIO_TD_SCDMA => "TD-SCDMA",
+        RADIO_5GNR => "NR5G",
+        _ => "unknown",
+    }
+}
+
+/// The serving system's radio interfaces as log text, e.g. "LTE, NR5G".
+pub fn radio_names(radios: &[u8]) -> String {
+    if radios.is_empty() {
+        return "none".to_owned();
+    }
+    radios
+        .iter()
+        .map(|&r| match r {
+            RADIO_GSM | RADIO_UMTS | RADIO_LTE | RADIO_TD_SCDMA | RADIO_5GNR => {
+                radio_name(r).to_owned()
+            }
+            other => format!("radio {other}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn decode_plmn_name(mcc: u16, mnc: u16, raw: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(raw)
         && !text.is_empty()
@@ -175,25 +204,125 @@ pub fn parse_signal(msg: &Message) -> Option<u8> {
         .map(|&rssi| percent((rssi as i8).into(), -113, -51))
 }
 
+/// How NR5G relates to the current registration. Keeps a real fallback (the
+/// serving radios no longer include NR5G, or an LTE cell stops offering the
+/// NR5G leg) apart from DCNR restriction and from a failed System Info query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nr5g {
+    /// Serving System lists NR5G itself: SA, or an active NR5G leg.
+    Serving,
+    /// LTE cell offers an NR5G leg (NSA) and reports DCNR unrestricted.
+    Offered,
+    /// LTE cell offers an NR5G leg, but the DCNR restriction TLV is missing
+    /// or malformed. Shown as 5g as before; the log says the state is unknown.
+    DcnrUnknown,
+    /// LTE cell offers an NR5G leg, but DCNR is restricted.
+    Restricted,
+    /// LTE cell explicitly reports no NR5G leg (TLV 0x4e is 0).
+    NotOffered,
+    /// System Info could not be read, or TLV 0x4e is missing or malformed:
+    /// the LTE cell's NR5G state is unknown.
+    Unknown,
+}
+
+/// What Modem1.Technology shows, and what the serving system actually says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shown {
+    /// What Modem1.Technology shows.
+    pub technology: Technology,
+    /// Radio technology from the Serving System, before the NSA rule.
+    pub serving: Technology,
+    /// NR5G detail: from the serving radios on NR5G, from System Info on LTE.
+    pub nr5g: Option<Nr5g>,
+}
+
+impl Shown {
+    /// Why the network type shows as it does, for logs.
+    pub fn detail(&self) -> &'static str {
+        match (self.serving, self.nr5g) {
+            (Technology::None, _) => "not registered",
+            (Technology::G5, _) => "NR5G in serving radios",
+            (Technology::G4, Some(Nr5g::Offered)) => "NR5G NSA offered, DCNR unrestricted",
+            (Technology::G4, Some(Nr5g::DcnrUnknown)) => "NR5G NSA offered, DCNR unknown",
+            (Technology::G4, Some(Nr5g::Restricted)) => "NR5G NSA offered, DCNR restricted",
+            (Technology::G4, Some(Nr5g::NotOffered)) => "no NR5G offered",
+            (Technology::G4, Some(Nr5g::Unknown)) => "NR5G state unknown",
+            _ => "no NR5G",
+        }
+    }
+}
+
+/// The NR5G state of an LTE cell, from the Get System Info response TLVs:
+/// 0x4e EUTRA with NR5G availability, 0x4f DCNR restriction. (The System Info
+/// indication carries the same pair as 0x50 and 0x51.) A missing or malformed
+/// 0x4e is unknown, not an explicit "no NR5G"; a missing or malformed 0x4f is
+/// unknown DCNR, not "unrestricted".
+pub fn parse_nr5g(msg: &Message) -> Nr5g {
+    match msg.tlv(0x4e) {
+        Some(&[0]) => Nr5g::NotOffered,
+        Some(&[1]) => match msg.tlv(0x4f) {
+            Some(&[1]) => Nr5g::Restricted,
+            Some(&[0]) => Nr5g::Offered,
+            _ => Nr5g::DcnrUnknown,
+        },
+        _ => Nr5g::Unknown,
+    }
+}
+
 /// Whether the LTE cell offers an NR5G leg (NSA) and does not keep this phone
 /// from it, from System Info. Android shows 5G then, with or without the leg.
+/// Keeps the original display rule: only an explicit DCNR restriction hides
+/// the leg; an unknown DCNR state still shows 5G.
 pub fn parse_offers_nr5g(msg: &Message) -> bool {
-    // EUTRA with NR5G availability, DCNR restriction.
-    matches!(msg.tlv(0x4e), Some(&[1])) && !matches!(msg.tlv(0x4f), Some(&[1]))
+    matches!(parse_nr5g(msg), Nr5g::Offered | Nr5g::DcnrUnknown)
+}
+
+/// The network type to show and its basis, from the serving system and the
+/// Get System Info reply; `info` is None when that request failed.
+pub fn shown_from(s: &Serving, info: Option<&Message>) -> Shown {
+    let serving = s.technology();
+    let nr5g = match serving {
+        Technology::G5 => Some(Nr5g::Serving),
+        Technology::G4 => Some(info.map_or(Nr5g::Unknown, parse_nr5g)),
+        _ => None,
+    };
+    let technology = match nr5g {
+        Some(Nr5g::Serving | Nr5g::Offered | Nr5g::DcnrUnknown) => Technology::G5,
+        _ => serving,
+    };
+    Shown {
+        technology,
+        serving,
+        nr5g,
+    }
+}
+
+/// The network type to show and its basis: serving radios and NR5G state.
+/// Queries System Info only for LTE, as before.
+pub async fn shown_network(nas: &Client, s: &Serving) -> Result<Shown, Error> {
+    if s.technology() != Technology::G4 {
+        return Ok(shown_from(s, None));
+    }
+    let reply = nas.call(Message::request(SYSTEM_INFO), TIMEOUT).await?;
+    Ok(shown_from(s, Some(&reply)))
 }
 
 /// The network type to show: LTE on a cell that offers an NR5G leg is 5G.
 pub async fn shown_technology(nas: &Client, s: &Serving) -> Result<Technology, Error> {
-    let technology = s.technology();
-    if technology != Technology::G4 {
-        return Ok(technology);
-    }
-    let reply = nas.call(Message::request(SYSTEM_INFO), TIMEOUT).await?;
-    Ok(if parse_offers_nr5g(&reply) {
-        Technology::G5
-    } else {
-        technology
-    })
+    Ok(shown_network(nas, s).await?.technology)
+}
+
+/// The network line for the journal: state, shown type, packet service, and
+/// the serving radios and NR5G state behind it, so a real fallback reads
+/// differently from a restriction or an unknown state.
+pub fn log_line(state: &str, attached: bool, s: &Serving, shown: Shown) -> String {
+    format!(
+        "network: {state}, {}, packet service {} (radios: {}; {})",
+        shown.technology.as_str(),
+        if attached { "attached" } else { "detached" },
+        radio_names(&s.radios),
+        shown.detail(),
+    )
 }
 
 pub async fn signal(nas: &Client) -> Result<Option<u8>, Error> {
@@ -206,30 +335,78 @@ pub async fn signal(nas: &Client) -> Result<Option<u8>, Error> {
 
 pub const VOICE_CENTRIC: u32 = 1;
 pub const DATA_CENTRIC: u32 = 2;
+pub const VOICE_CS_ONLY: u32 = 0;
+pub const VOICE_PS_ONLY: u32 = 1;
 pub const VOICE_CS_PREFERRED: u32 = 2;
 pub const VOICE_PS_PREFERRED: u32 = 3;
 /// Settings changed with this last until the modem restarts.
 const UNTIL_POWER_CYCLE: u8 = 0;
+
+/// The usage and voice domain preference dmail keeps: data-centric while IMS
+/// is off, voice-centric while IMS registers or is registered. Voice over PS
+/// is preferred either way: CS preferred makes the modem leave 5G SA/NSA for
+/// a circuit-switched voice domain (bixi, 2026-12-22).
+pub fn wanted_voice_preference(ims_active: bool) -> (u32, u32) {
+    let usage = if ims_active {
+        VOICE_CENTRIC
+    } else {
+        DATA_CENTRIC
+    };
+    (usage, VOICE_PS_PREFERRED)
+}
+
+pub fn usage_name(usage: Option<u32>) -> &'static str {
+    match usage {
+        Some(VOICE_CENTRIC) => "voice centric",
+        Some(DATA_CENTRIC) => "data centric",
+        Some(_) => "unknown",
+        None => "unset",
+    }
+}
+
+pub fn voice_domain_name(voice: Option<u32>) -> &'static str {
+    match voice {
+        Some(VOICE_CS_ONLY) => "CS only",
+        Some(VOICE_PS_ONLY) => "PS only",
+        Some(VOICE_CS_PREFERRED) => "CS preferred",
+        Some(VOICE_PS_PREFERRED) => "PS preferred",
+        Some(_) => "unknown",
+        None => "unset",
+    }
+}
+
+/// Reads usage (voice or data centric) and voice domain preference from a
+/// Get System Selection Preference reply.
+pub fn parse_voice_preference(msg: &Message) -> (Option<u32>, Option<u32>) {
+    let word = |t| match msg.tlv(t) {
+        Some(&[a, b, c, d]) => Some(u32::from_le_bytes([a, b, c, d])),
+        _ => None,
+    };
+    (word(0x1f), word(0x20))
+}
 
 /// Usage (voice or data centric) and voice domain preference.
 pub async fn voice_preference(nas: &Client) -> Result<(Option<u32>, Option<u32>), Error> {
     let reply = nas
         .call(Message::request(SELECTION_PREFERENCE), TIMEOUT)
         .await?;
-    let word = |t| match reply.tlv(t) {
-        Some(&[a, b, c, d]) => Some(u32::from_le_bytes([a, b, c, d])),
-        _ => None,
-    };
-    Ok((word(0x1f), word(0x20)))
+    Ok(parse_voice_preference(&reply))
+}
+
+/// The Set System Selection Preference request for usage and voice domain
+/// preference, until the modem restarts.
+pub fn voice_preference_request(usage: u32, voice: u32) -> Message {
+    Message::request(SET_SELECTION_PREFERENCE)
+        .with(0x17, [UNTIL_POWER_CYCLE])
+        .with(0x21, usage.to_le_bytes())
+        .with(0x23, voice.to_le_bytes())
 }
 
 /// Sets usage and voice domain preference until the modem restarts.
 pub async fn set_voice_preference(nas: &Client, usage: u32, voice: u32) -> Result<(), Error> {
-    let msg = Message::request(SET_SELECTION_PREFERENCE)
-        .with(0x17, [UNTIL_POWER_CYCLE])
-        .with(0x21, usage.to_le_bytes())
-        .with(0x23, voice.to_le_bytes());
-    nas.call(msg, TIMEOUT).await.map(drop)
+    nas.call(voice_preference_request(usage, voice), TIMEOUT)
+        .await
+        .map(drop)
 }
 
 /// A registration the network refused, as 3GPP TS 24.008 and 24.301 number
@@ -298,22 +475,42 @@ pub fn parse_reject(msg: &Message) -> Option<Reject> {
     })
 }
 
-/// Asks for a Network Reject indication on every refusal, keeping the system
-/// info indications.
+/// Asks for a Network Reject indication on every refusal; system info
+/// indications are not suppressed.
 pub async fn report_rejects(nas: &Client) -> Result<(), Error> {
     let msg = Message::request(REGISTER_INDICATIONS).with(0x21, [1, 0]);
     nas.call(msg, TIMEOUT).await.map(drop)
 }
 
-/// Asks for indications on selection preference changes, registration
-/// changes, signal crossing a threshold and network rejects.
-pub async fn report_changes(nas: &Client) -> Result<(), Error> {
-    let msg = Message::request(REGISTER_INDICATIONS)
+/// The Register Indications request for System Info events: NR5G availability
+/// and DCNR restriction can change while the serving system stays the same LTE
+/// cell.
+pub fn register_system_info_request() -> Message {
+    Message::request(REGISTER_INDICATIONS).with(0x18, [1])
+}
+
+/// Asks for System Info indications.
+pub async fn report_system_info(nas: &Client) -> Result<(), Error> {
+    nas.call(register_system_info_request(), TIMEOUT)
+        .await
+        .map(drop)
+}
+
+/// The Register Indications request dmail sends: selection preference,
+/// serving system, system info, signal and network rejects.
+pub fn register_changes_request() -> Message {
+    Message::request(REGISTER_INDICATIONS)
         .with(0x10, [1])
         .with(0x13, [1])
+        .with(0x18, [1])
         .with(0x19, [1])
-        .with(0x21, [1, 0]);
-    nas.call(msg, TIMEOUT).await?;
+        .with(0x21, [1, 0])
+}
+
+/// Asks for indications on selection preference changes, registration
+/// changes, system info, signal crossing a threshold and network rejects.
+pub async fn report_changes(nas: &Client) -> Result<(), Error> {
+    nas.call(register_changes_request(), TIMEOUT).await?;
     // Signal indications come only when one of these levels is crossed: RSSI
     // in dBm for 2G and 3G, RSRP in dBm for LTE.
     let mut rssi = vec![4];
@@ -360,6 +557,17 @@ mod tests {
             .fold(Message::request(SERVING_SYSTEM), |m, &(t, v)| m.with(t, v))
     }
 
+    fn serving_with(radios: &[u8], registration: u8) -> Serving {
+        let mut system = vec![registration, 1, 1, 1, radios.len() as u8];
+        system.extend_from_slice(radios);
+        parse_serving(&indication(&[(0x01, &system)])).unwrap()
+    }
+
+    fn system_info(tlvs: &[(u8, &[u8])]) -> Message {
+        tlvs.iter()
+            .fold(Message::request(SYSTEM_INFO), |m, &(t, v)| m.with(t, v))
+    }
+
     #[test]
     fn reads_lte_registration() {
         let mut plmn = vec![222, 0, 50, 0, 5];
@@ -393,6 +601,23 @@ mod tests {
     }
 
     #[test]
+    fn signal_prefers_nr5g_rsrp_when_the_leg_reports_one() {
+        // NR5G RSRP -119 dBm.
+        let nr = Message::request(SIGNAL_INFO).with(0x17, [0x89, 0xff, 0, 0]);
+        assert_eq!(parse_signal(&nr), Some(50));
+        // EN-DC with no NR leg reports -32768 (0x8000): fall back to LTE RSRP.
+        let no_leg = Message::request(SIGNAL_INFO)
+            .with(0x17, [0x00, 0x80, 0, 0])
+            .with(0x14, [0xc0, 0xf6, 0x89, 0xff, 0, 0]);
+        assert_eq!(parse_signal(&no_leg), Some(50));
+        // An invalid LTE RSRP falls through to RSSI.
+        let bad_lte = Message::request(SIGNAL_INFO)
+            .with(0x14, [0, 0, 0x00, 0x80, 0, 0])
+            .with(0x12, [(-82i8) as u8]);
+        assert_eq!(parse_signal(&bad_lte), Some(50));
+    }
+
+    #[test]
     fn lte_offering_nr5g() {
         let info = |tlvs: &[(u8, &[u8])]| {
             tlvs.iter()
@@ -403,6 +628,201 @@ mod tests {
         assert!(!parse_offers_nr5g(&info(&[(0x4e, &[1]), (0x4f, &[1])])));
         assert!(!parse_offers_nr5g(&info(&[(0x4e, &[0]), (0x4f, &[0])])));
         assert!(!parse_offers_nr5g(&info(&[])));
+    }
+
+    #[test]
+    fn missing_or_malformed_nr5g_tlvs_are_unknown() {
+        // Missing or malformed 0x4e is not an explicit "no NR5G": the display
+        // stays 4g as before, but the state is logged as unknown.
+        let no_nr: &[&[(u8, &[u8])]] = &[&[], &[(0x4f, &[0])], &[(0x4e, &[0, 1])], &[(0x4e, &[2])]];
+        for tlvs in no_nr {
+            let msg = system_info(tlvs);
+            assert_eq!(parse_nr5g(&msg), Nr5g::Unknown, "{tlvs:?}");
+            assert!(!parse_offers_nr5g(&msg), "{tlvs:?}");
+            let shown = shown_from(&serving_with(&[RADIO_LTE], 1), Some(&msg));
+            assert_eq!(shown.technology, Technology::G4);
+            assert_eq!(shown.nr5g, Some(Nr5g::Unknown));
+            assert_eq!(shown.detail(), "NR5G state unknown");
+        }
+
+        // 0x4e says NR5G is offered, but 0x4f is missing or malformed: the
+        // original display rule still shows 5g, while the log says DCNR
+        // unknown instead of claiming it is unrestricted.
+        let unknown_dcnr: &[&[(u8, &[u8])]] = &[
+            &[(0x4e, &[1])],
+            &[(0x4e, &[1]), (0x4f, &[0, 1])],
+            &[(0x4e, &[1]), (0x4f, &[2])],
+        ];
+        for tlvs in unknown_dcnr {
+            let msg = system_info(tlvs);
+            assert_eq!(parse_nr5g(&msg), Nr5g::DcnrUnknown, "{tlvs:?}");
+            assert!(parse_offers_nr5g(&msg), "{tlvs:?}");
+            let shown = shown_from(&serving_with(&[RADIO_LTE], 1), Some(&msg));
+            assert_eq!(shown.technology, Technology::G5);
+            assert_eq!(shown.nr5g, Some(Nr5g::DcnrUnknown));
+            assert_eq!(shown.detail(), "NR5G NSA offered, DCNR unknown");
+        }
+
+        // Explicit values keep their meaning.
+        assert_eq!(parse_nr5g(&system_info(&[(0x4e, &[0])])), Nr5g::NotOffered);
+        assert_eq!(
+            parse_nr5g(&system_info(&[(0x4e, &[1]), (0x4f, &[0])])),
+            Nr5g::Offered
+        );
+        assert_eq!(
+            parse_nr5g(&system_info(&[(0x4e, &[1]), (0x4f, &[1])])),
+            Nr5g::Restricted
+        );
+
+        // A failed System Info is unknown too, and still shows 4g.
+        let failed = shown_from(&serving_with(&[RADIO_LTE], 1), None);
+        assert_eq!(
+            (failed.technology, failed.nr5g),
+            (Technology::G4, Some(Nr5g::Unknown))
+        );
+        assert_eq!(failed.detail(), "NR5G state unknown");
+    }
+
+    #[test]
+    fn shown_network_tells_sa_nsa_restriction_and_failure_apart() {
+        // NR5G in the serving radios: SA, or an active NR5G leg.
+        let sa = shown_from(&serving_with(&[RADIO_5GNR], 1), None);
+        assert_eq!(sa.technology, Technology::G5);
+        assert_eq!(sa.serving, Technology::G5);
+        assert_eq!(sa.nr5g, Some(Nr5g::Serving));
+        assert_eq!(sa.detail(), "NR5G in serving radios");
+
+        // LTE and NR5G together in the serving radios is NR5G too.
+        let endc = shown_from(&serving_with(&[RADIO_LTE, RADIO_5GNR], 1), None);
+        assert_eq!(
+            (endc.technology, endc.serving, endc.nr5g),
+            (Technology::G5, Technology::G5, Some(Nr5g::Serving))
+        );
+
+        // LTE offering the NR5G leg: shown 5g (NSA), as Android does.
+        let nsa = shown_from(
+            &serving_with(&[RADIO_LTE], 1),
+            Some(&system_info(&[(0x4e, &[1]), (0x4f, &[0])])),
+        );
+        assert_eq!(nsa.technology, Technology::G5);
+        assert_eq!(nsa.serving, Technology::G4);
+        assert_eq!(nsa.nr5g, Some(Nr5g::Offered));
+        assert_eq!(nsa.detail(), "NR5G NSA offered, DCNR unrestricted");
+
+        // DCNR restricted: shown 4g though the cell still offers the leg.
+        let restricted = shown_from(
+            &serving_with(&[RADIO_LTE], 1),
+            Some(&system_info(&[(0x4e, &[1]), (0x4f, &[1])])),
+        );
+        assert_eq!(restricted.technology, Technology::G4);
+        assert_eq!(restricted.nr5g, Some(Nr5g::Restricted));
+        assert_eq!(restricted.detail(), "NR5G NSA offered, DCNR restricted");
+
+        // LTE without the leg, and a failed System Info, read differently.
+        let lte = shown_from(
+            &serving_with(&[RADIO_LTE], 1),
+            Some(&system_info(&[(0x4e, &[0])])),
+        );
+        assert_eq!(lte.technology, Technology::G4);
+        assert_eq!(lte.nr5g, Some(Nr5g::NotOffered));
+        let unknown = shown_from(&serving_with(&[RADIO_LTE], 1), None);
+        assert_eq!(unknown.technology, Technology::G4);
+        assert_eq!(unknown.nr5g, Some(Nr5g::Unknown));
+        assert_ne!(lte.detail(), unknown.detail());
+
+        // 3G and unregistered need no System Info.
+        let umts = shown_from(&serving_with(&[RADIO_UMTS], 1), None);
+        assert_eq!((umts.technology, umts.nr5g), (Technology::G3, None));
+        let off = shown_from(&serving_with(&[RADIO_LTE], 0), None);
+        assert_eq!((off.technology, off.nr5g), (Technology::None, None));
+        assert_eq!(off.detail(), "not registered");
+    }
+
+    #[test]
+    fn radio_names_are_readable() {
+        assert_eq!(radio_names(&[]), "none");
+        assert_eq!(radio_names(&[RADIO_LTE]), "LTE");
+        assert_eq!(radio_names(&[RADIO_LTE, RADIO_5GNR]), "LTE, NR5G");
+        assert_eq!(radio_names(&[42]), "radio 42");
+    }
+
+    #[test]
+    fn log_lines_tell_real_fallback_from_restriction_and_unknown() {
+        let line = |radios: &[u8], info: Option<&Message>| {
+            let s = serving_with(radios, 1);
+            let shown = shown_from(&s, info);
+            log_line("registered", true, &s, shown)
+        };
+        assert_eq!(
+            line(&[RADIO_5GNR], None),
+            "network: registered, 5g, packet service attached (radios: NR5G; NR5G in serving radios)"
+        );
+        assert_eq!(
+            line(
+                &[RADIO_LTE],
+                Some(&system_info(&[(0x4e, &[1]), (0x4f, &[0])]))
+            ),
+            "network: registered, 5g, packet service attached (radios: LTE; NR5G NSA offered, DCNR unrestricted)"
+        );
+        assert_eq!(
+            line(
+                &[RADIO_LTE],
+                Some(&system_info(&[(0x4e, &[1]), (0x4f, &[1])]))
+            ),
+            "network: registered, 4g, packet service attached (radios: LTE; NR5G NSA offered, DCNR restricted)"
+        );
+        assert_eq!(
+            line(&[RADIO_LTE], Some(&system_info(&[(0x4e, &[0])]))),
+            "network: registered, 4g, packet service attached (radios: LTE; no NR5G offered)"
+        );
+        assert_eq!(
+            line(&[RADIO_LTE], Some(&system_info(&[(0x4e, &[1])]))),
+            "network: registered, 5g, packet service attached (radios: LTE; NR5G NSA offered, DCNR unknown)"
+        );
+        assert_eq!(
+            line(&[RADIO_LTE], None),
+            "network: registered, 4g, packet service attached (radios: LTE; NR5G state unknown)"
+        );
+        // A real fallback (NR5G in the serving radios -> LTE) changes the
+        // radios; restriction and unknown keep them and change the reason.
+        assert_ne!(line(&[RADIO_5GNR], None), line(&[RADIO_LTE], None));
+    }
+
+    #[test]
+    fn registers_system_info_indications() {
+        let msg = register_changes_request();
+        assert_eq!(msg.tlv(0x10), Some(&[1u8][..]));
+        assert_eq!(msg.tlv(0x13), Some(&[1u8][..]));
+        assert_eq!(msg.tlv(0x18), Some(&[1u8][..]));
+        assert_eq!(msg.tlv(0x19), Some(&[1u8][..]));
+        assert_eq!(msg.tlv(0x21), Some(&[1u8, 0][..]));
+        assert_eq!(register_system_info_request().tlv(0x18), Some(&[1u8][..]));
+    }
+
+    #[test]
+    fn voice_preference_keeps_ps_preferred() {
+        assert_eq!(
+            wanted_voice_preference(false),
+            (DATA_CENTRIC, VOICE_PS_PREFERRED)
+        );
+        assert_eq!(
+            wanted_voice_preference(true),
+            (VOICE_CENTRIC, VOICE_PS_PREFERRED)
+        );
+        // QMI NAS enum values: data centric 2, PS preferred 3.
+        assert_eq!((DATA_CENTRIC, VOICE_PS_PREFERRED), (2, 3));
+
+        let request = voice_preference_request(DATA_CENTRIC, VOICE_PS_PREFERRED);
+        assert_eq!(request.tlv(0x17), Some(&[0u8][..])); // until power cycle
+        assert_eq!(request.tlv(0x21), Some(&[2u8, 0, 0, 0][..]));
+        assert_eq!(request.tlv(0x23), Some(&[3u8, 0, 0, 0][..]));
+
+        let reply = Message::request(SELECTION_PREFERENCE)
+            .with(0x1f, DATA_CENTRIC.to_le_bytes())
+            .with(0x20, VOICE_PS_PREFERRED.to_le_bytes());
+        assert_eq!(parse_voice_preference(&reply), (Some(2), Some(3)));
+        assert_eq!(usage_name(Some(2)), "data centric");
+        assert_eq!(voice_domain_name(Some(3)), "PS preferred");
     }
 
     #[test]
