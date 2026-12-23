@@ -1008,8 +1008,7 @@ static int gf_save_template(struct gf_ctx *g, uint32_t gid, uint32_t fid)
 	gf_put32(buf + GF_TA_HDR_SIZE + 4u, fid);
 	int st = gf_invoke(g, GF_CMD_SAVE, buf, sizeof(buf));
 	if (st != 0) {
-		fprintf(stderr, "gf3626-worker: save(gid=%u, fid=%u) failed: %d\n",
-			gid, fid, st);
+		fprintf(stderr, "gf3626-worker: save template failed: %d\n", st);
 		return st < 0 ? st : -EIO;
 	}
 	return 0;
@@ -1077,31 +1076,41 @@ static int gf_authorize(struct gf_ctx *g, uint8_t hat_out[GF_HAT_SIZE])
 	return rc;
 }
 
+static int gf_enroll_failed(const char *stage, int rc)
+{
+	fprintf(stderr, "gf3626-worker: enroll failed stage=%s rc=%d\n", stage, rc);
+	return rc;
+}
+
 static int do_enroll(struct gf_ctx *g)
 {
+	const char *stage = "init";
 	int rc = gf_ensure_init(g);
 	if (rc)
-		return rc;
+		return gf_enroll_failed(stage, rc);
 
 	uint8_t hat[GF_HAT_SIZE] = { 0 };
+	stage = "pre_enroll";
 	rc = gf_authorize(g, hat);
 	if (rc)
-		return rc;
+		return gf_enroll_failed(stage, rc);
 
 	uint8_t ebuf[GF_LEN_ENROLL];
 	gf_build_enroll(ebuf, 0u, hat);
 	explicit_bzero(hat, sizeof(hat));
 
+	stage = "start";
 	int st = gf_invoke(g, GF_CMD_ENROLL, ebuf, sizeof(ebuf));
 	explicit_bzero(ebuf, sizeof(ebuf));
 	if (st != 0) {
-		fprintf(stderr, "gf3626-worker: enroll start failed: %d\n", st);
 		uint8_t post[GF_LEN_POST_ENROLL] = { 0 };
 		(void)gf_invoke(g, GF_CMD_POST_ENROLL, post, sizeof(post));
-		return st < 0 ? st : -EACCES;
+		rc = st < 0 ? st : -EACCES;
+		return gf_enroll_failed(stage, rc);
 	}
 	gf_drain_irq(g);
 
+	stage = "prepared";
 	rc = emit_line(g, "UFW1 prepared");
 	if (rc)
 		goto abort_enroll;
@@ -1113,6 +1122,7 @@ static int do_enroll(struct gf_ctx *g)
 
 	for (int iter = 0; iter < 120 && !worker_stopping; iter++) {
 		char cmd[64];
+		stage = "capture";
 		rc = read_control_line(g, cmd, sizeof(cmd), 120000);
 		if (rc)
 			goto abort_enroll;
@@ -1126,10 +1136,12 @@ static int do_enroll(struct gf_ctx *g)
 		int img_status = (int)GF_ERROR_ACQUIRED_PARTIAL;
 
 		while (!got_image && !worker_stopping) {
+			stage = "irq_wait";
 			rc = gf_wait_irq(g, false, 120000);
 			if (rc < 0)
 				goto abort_enroll;
 			uint32_t irq_type = 0;
+			stage = "irq_handle";
 			int ir = gf_process_irq(g, &irq_type);
 			if (ir < 0) {
 				rc = ir;
@@ -1146,10 +1158,12 @@ static int do_enroll(struct gf_ctx *g)
 			}
 		}
 		if (!got_image) {
+			stage = "irq_wait";
 			rc = -ECANCELED;
 			goto abort_enroll;
 		}
 
+		stage = "captured";
 		rc = emit_line(g, "UFW1 captured");
 		if (rc)
 			goto abort_enroll;
@@ -1182,6 +1196,7 @@ static int do_enroll(struct gf_ctx *g)
 			sample_code = 3;
 		}
 
+		stage = "sample";
 		if (fprintf(g->records, "UFW1 sample %u %u 0 %u\n",
 			    sample_code, rem, total) < 0 ||
 		    fflush(g->records)) {
@@ -1189,6 +1204,7 @@ static int do_enroll(struct gf_ctx *g)
 			goto abort_enroll;
 		}
 
+		stage = "finish";
 		rc = read_control_line(g, cmd, sizeof(cmd), 10000);
 		if (rc)
 			goto abort_enroll;
@@ -1198,10 +1214,12 @@ static int do_enroll(struct gf_ctx *g)
 		}
 
 		if (sample_code == 0 && rem == 0) {
+			stage = "fid_missing";
 			if (fid == 0) {
 				rc = -EIO;
 				goto abort_enroll;
 			}
+			stage = "save";
 			rc = gf_save_template(g, gid, fid);
 			if (rc)
 				goto abort_enroll;
@@ -1210,24 +1228,29 @@ static int do_enroll(struct gf_ctx *g)
 			(void)gf_cancel_sensor(g);
 			if (!g->resident)
 				gf_power_off(g);
+			stage = "cleaned";
 			rc = emit_line(g, "UFW1 cleaned");
 			if (rc)
-				return rc;
+				return gf_enroll_failed(stage, rc);
+			stage = "result";
 			if (fprintf(g->records, "UFF1 result 0 %u\n", fid) < 0 ||
 			    fflush(g->records))
-				return -EPIPE;
+				return gf_enroll_failed(stage, -EPIPE);
 			return 0;
 		}
 
 		if (!finger_up) {
+			stage = "finger_up";
 			rc = gf_wait_finger_up(g, -1);
 			if (rc)
 				goto abort_enroll;
 		}
+		stage = "idle";
 		rc = emit_line(g, "UFW1 idle");
 		if (rc)
 			goto abort_enroll;
 	}
+	stage = "loop";
 	rc = -ECANCELED;
 
 abort_enroll:
@@ -1236,7 +1259,7 @@ abort_enroll:
 		(void)gf_cancel_sensor(g);
 		(void)gf_invoke(g, GF_CMD_POST_ENROLL, post, sizeof(post));
 	}
-	return rc;
+	return gf_enroll_failed(stage, rc);
 }
 
 static int gf_arm_authenticate(struct gf_ctx *g)
@@ -1490,7 +1513,7 @@ static int gf_operate(struct gf_ctx *g, const char *op, uint32_t id)
 		if (g->fp_fd < 0) {
 			g->fp_fd = open(GF_FP_DEVICE, O_RDWR | O_CLOEXEC);
 			if (g->fp_fd < 0)
-				return -errno;
+				return gf_enroll_failed("open", -errno);
 		}
 		rc = do_enroll(g);
 	} else if (!strcmp(op, "verify")) {
@@ -1687,7 +1710,9 @@ static int resident_serve(void)
 			continue;
 		}
 		g.records = records;
-		(void)gf_operate(&g, op, id);
+		int op_rc = gf_operate(&g, op, id);
+		if (op_rc && !strcmp(op, "enroll"))
+			fprintf(stderr, "gf3626-worker: resident enroll failed rc=%d\n", op_rc);
 		fclose(records);
 		g.records = NULL;
 		close(client);
