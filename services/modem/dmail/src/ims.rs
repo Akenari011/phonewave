@@ -83,6 +83,7 @@ const HELLO_SIDE: u32 = 0xad30;
 const PROPERTY_SIZE: usize = 512;
 const PROBE_PORT: u16 = 9099;
 const PROBE_PORT_2: u16 = 9098;
+const HELLO_FALLBACK_DELAY: Duration = Duration::from_millis(1500);
 
 fn log(what: impl std::fmt::Display) {
     eprintln!("dmail: VoLTE: {what}");
@@ -244,6 +245,40 @@ fn parse_services_changed(msg: &Message) -> ImsaServicesInfo {
 
 fn format_hex_compact(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Non-sensitive summary for unparseable DCM Link Address (0x23) packets:
+/// TLV shapes, optional u32 values for 0x10/0x11, and first 8 bytes of 0x01.
+fn link_address_summary(msg: &Message) -> String {
+    let mut parts = vec![format!("tlvs={}", tlv_shapes(msg))];
+    if let Some(v) = msg.tlv(0x10) {
+        if let Some(n) = u32_tlv(msg, 0x10) {
+            parts.push(format!("0x10={n:#x}({n})"));
+        } else {
+            parts.push(format!("0x10_len={}", v.len()));
+        }
+    }
+    if let Some(v) = msg.tlv(0x11) {
+        if let Some(n) = u32_tlv(msg, 0x11) {
+            parts.push(format!("0x11={n:#x}({n})"));
+        } else {
+            parts.push(format!("0x11_len={}", v.len()));
+        }
+    }
+    if let Some(v) = msg.tlv(0x01) {
+        let head = &v[..v.len().min(8)];
+        parts.push(format!("0x01_head={}", format_hex_compact(head)));
+    }
+    parts.join(" ")
+}
+
+fn next_wake(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
 }
 
 /// Compact `(tag:len)` summary of a QMI message's TLVs (omits raw values).
@@ -552,6 +587,8 @@ struct Ims<'a> {
     /// Where the connection manager's indications go.
     modem: Option<Addr>,
     handshake: Option<ModemEnd>,
+    hello_fallback_at: Option<Instant>,
+    properties_sent: bool,
     bearer: Option<Bearer>,
     txn: u16,
 }
@@ -654,6 +691,8 @@ impl<'a> Ims<'a> {
             dcm,
             modem: None,
             handshake: None,
+            hello_fallback_at: None,
+            properties_sent: false,
             bearer: None,
             txn: 0,
         })
@@ -710,7 +749,7 @@ impl<'a> Ims<'a> {
                         .map(Turn::Nas)
                         .map_err(|e| format!("NAS: {e}"))
                 };
-                let wake = attempt.wake();
+                let wake = next_wake(attempt.wake(), self.hello_fallback_at);
                 let time = async {
                     match wake {
                         Some(at) => Timer::at(at).await,
@@ -800,7 +839,15 @@ impl<'a> Ims<'a> {
                     }
                 }
                 Turn::Time => {
-                    if let Some(r) = attempt.timer(Instant::now()) {
+                    let now = Instant::now();
+                    if self.hello_fallback_at.is_some_and(|at| at <= now) {
+                        self.hello_fallback_at = None;
+                        if !self.properties_sent && self.handshake.is_some() {
+                            log("no HELLO_REPLY in 1.5s, sending properties fallback");
+                            self.send_properties().await?;
+                        }
+                    }
+                    if let Some(r) = attempt.timer(now) {
                         report(r);
                     }
                 }
@@ -900,11 +947,16 @@ impl<'a> Ims<'a> {
                         .send_to(&hello(end.id), to)
                         .await
                         .map_err(|e| format!("handshake: {e}"))?;
+                    let is_new = self.handshake.as_ref() != Some(&end);
                     self.handshake = Some(end);
+                    if is_new {
+                        self.properties_sent = false;
+                        self.hello_fallback_at = Some(Instant::now() + HELLO_FALLBACK_DELAY);
+                    }
                 } else {
                     log(format!(
-                        "DCM link address: unparseable TLV (tlvs={})",
-                        tlv_shapes(&msg)
+                        "DCM link address: unparseable TLV ({})",
+                        link_address_summary(&msg)
                     ));
                 }
                 Ok(())
@@ -913,7 +965,11 @@ impl<'a> Ims<'a> {
         }
     }
 
-    async fn send_properties(&self) -> Result<(), String> {
+    async fn send_properties(&mut self) -> Result<(), String> {
+        self.hello_fallback_at = None;
+        if self.properties_sent {
+            return Ok(());
+        }
         let Some(end) = &self.handshake else {
             return Ok(());
         };
@@ -928,6 +984,7 @@ impl<'a> Ims<'a> {
             self.udp.send_to(&[0], to(PROBE_PORT_2)).await
         };
         send.await.map_err(|e| format!("handshake: {e}"))?;
+        self.properties_sent = true;
         log("handshake done");
         Ok(())
     }
@@ -1134,5 +1191,29 @@ mod tests {
         assert_eq!(service_status_name(Some(0)), "no_service");
         assert_eq!(tlv_shapes(&ind), "0x10:4,0x11:4,0x13:4,0x14:4");
         assert_eq!(tlv_shapes(&Message::request(IMSA_SERVICES_CHANGED)), "none");
+    }
+
+    #[test]
+    fn summarizes_unparseable_link_address_and_picks_earliest_wake() {
+        let mut raw_01 = vec![0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        raw_01.extend_from_slice(b"fe80::1234:5678:abcd:ef00");
+        raw_01.truncate(32);
+        let msg = Message::request(DCM_LINK_ADDRESS)
+            .with(0x01, raw_01)
+            .with(0x10, 0x2au32.to_le_bytes())
+            .with(0x11, 0x07u32.to_le_bytes());
+        let s = link_address_summary(&msg);
+        assert!(s.contains("tlvs=0x01:32,0x10:4,0x11:4"));
+        assert!(s.contains("0x10=0x2a(42)"));
+        assert!(s.contains("0x11=0x7(7)"));
+        assert!(s.contains("0x01_head=0102030405060708"));
+        assert!(!s.contains("fe80::"));
+
+        let t1 = Instant::now();
+        let t2 = t1 + Duration::from_secs(2);
+        assert_eq!(next_wake(Some(t2), Some(t1)), Some(t1));
+        assert_eq!(next_wake(None, Some(t1)), Some(t1));
+        assert_eq!(next_wake(Some(t2), None), Some(t2));
+        assert_eq!(next_wake(None, None), None);
     }
 }
