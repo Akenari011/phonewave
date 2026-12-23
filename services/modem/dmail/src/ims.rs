@@ -504,6 +504,33 @@ fn invalid_profile_id(reply: &Message) -> bool {
         && data::end_reason(reply).verbose == Some((VERBOSE_INTERNAL, VERBOSE_INVALID_PROFILE_ID))
 }
 
+/// The modem's req_id token: exactly the four bytes it sends in TLV 0x10.
+fn valid_token(token: &[u8]) -> bool {
+    token.len() == 4
+}
+
+/// Whether two DCM Activate requests have the same complete TLV content. The
+/// transaction id is not part of the content and is ignored.
+fn same_activation(a: &Message, b: &Message) -> bool {
+    a.kind == b.kind && a.id == b.id && a.tlvs().eq(b.tlvs())
+}
+
+/// Whether `msg` repeats the activation that started a bearer: the same valid
+/// 4-byte token (TLV 0x10 present) and the same complete request TLV content
+/// (ignoring txn).
+fn repeats_activation(old: &Message, old_token: &[u8], msg: &Message, token: &[u8]) -> bool {
+    valid_token(token)
+        && msg.tlv(0x10) == Some(token)
+        && old_token == token
+        && same_activation(old, msg)
+}
+
+/// Whether the address WDS reports is still the bearer's own address (and not
+/// the unspecified address of a session that went away).
+fn still_active_address(original: IpAddr, queried: IpAddr) -> bool {
+    queried == original && !queried.is_unspecified()
+}
+
 /// rmnet_ims0, removed however the run ends.
 struct Link(Netlink);
 
@@ -535,6 +562,11 @@ struct Bearer {
     handle: u32,
     token: Vec<u8>,
     mux: u8,
+    family: u8,
+    address: IpAddr,
+    mode: &'static str,
+    /// The DCM Activate that started this bearer, to recognise a repeat.
+    activation: Message,
 }
 
 fn alloc_bearer_mux(used: &[u8]) -> Option<u8> {
@@ -973,7 +1005,7 @@ impl<'a> Ims<'a> {
                 // A failure after a success reply resets the phone: refuse in
                 // the reply itself.
                 let started = if apn.eq_ignore_ascii_case(BEARER_APN) {
-                    self.start_bearer(token.clone()).await
+                    self.start_bearer(&msg, token.clone()).await
                 } else {
                     Err(format!("no bearer for APN {apn:?}"))
                 };
@@ -984,10 +1016,11 @@ impl<'a> Ims<'a> {
                     tlv_shapes(&msg)
                 ));
                 match started {
-                    Ok((handle, mux, address, mode)) => {
+                    Ok((handle, mux, address, mode, reused)) => {
                         let family = if address.is_ipv6() { "IPv6" } else { "IPv4" };
+                        let what = if reused { "reused" } else { "up" };
                         log(format!(
-                            "IMS bearer up (apn={apn:?} family={family} mode={mode} req_id={tok_hex} mux={mux} handle={handle:#x} active={})",
+                            "IMS bearer {what} (apn={apn:?} family={family} mode={mode} req_id={tok_hex} mux={mux} handle={handle:#x} active={})",
                             self.bearers.len()
                         ));
                         let reply = answer(&msg, DCM_OK)
@@ -1084,7 +1117,14 @@ impl<'a> Ims<'a> {
     /// Replaces an existing bearer only when `token` matches; distinct `req_id`
     /// bearers stay alive concurrently. IPv6 first: Iliad refuses IPv4 on its
     /// IMS profile (nx809j, 2026-11-02).
-    async fn start_bearer(&mut self, token: Vec<u8>) -> Result<(u32, u8, IpAddr, &'static str), String> {
+    async fn start_bearer(
+        &mut self,
+        msg: &Message,
+        token: Vec<u8>,
+    ) -> Result<(u32, u8, IpAddr, &'static str, bool), String> {
+        if let Some((handle, mux, address, mode)) = self.reuse_bearer(msg, &token).await {
+            return Ok((handle, mux, address, mode, true));
+        }
         if let Some(old) = self.take_bearer(&token) {
             log(format!(
                 "replacing same-req_id bearer (handle={:#x} mux={} req_id={})",
@@ -1142,8 +1182,12 @@ impl<'a> Ims<'a> {
                         handle,
                         token,
                         mux,
+                        family,
+                        address,
+                        mode,
+                        activation: msg.clone(),
                     });
-                    return Ok((handle, mux, address, mode));
+                    return Ok((handle, mux, address, mode, false));
                 }
                 Err(e) => {
                     let _ = data::stop(&wds, handle).await;
@@ -1152,6 +1196,26 @@ impl<'a> Ims<'a> {
             }
         }
         Err(refused.join("; "))
+    }
+
+    /// A repeat of an activation for a bearer that is still live: the same
+    /// valid 4-byte token and the same complete request TLV content (ignoring
+    /// txn). The bearer's own WDS client must still report its address; only
+    /// then is its original client, handle and mux reused.
+    async fn reuse_bearer(
+        &self,
+        msg: &Message,
+        token: &[u8],
+    ) -> Option<(u32, u8, IpAddr, &'static str)> {
+        let old = self.bearers.iter().find(|b| b.token == token)?;
+        if !repeats_activation(&old.activation, &old.token, msg, token) {
+            return None;
+        }
+        let address = bearer_address(&old.wds, old.family).await.ok()?;
+        if !still_active_address(old.address, address) {
+            return None;
+        }
+        Some((old.handle, old.mux, address, old.mode))
     }
 }
 
@@ -1397,5 +1461,71 @@ mod tests {
         assert_eq!(apn.tlv(0x31), None);
         assert_eq!(apn.tlv(0x32), None);
         assert_eq!(apn.tlv(0x34), None);
+    }
+
+    fn activate(txn: u16, token: [u8; 4]) -> Message {
+        let mut msg = Message::request(DCM_ACTIVATE)
+            .with(0x01, [3, b'i', b'm', b's'])
+            .with(0x10, token)
+            .with(0x11, [0, 0, 0, 0])
+            .with(0x12, [0, 0, 0, 0])
+            .with(0x13, [0, 0, 0, 0]);
+        msg.txn = txn;
+        msg
+    }
+
+    #[test]
+    fn repeats_only_same_valid_token_and_complete_request_tlvs() {
+        let first = activate(8, [0x65, 0, 0, 0]);
+        let again = activate(9, [0x65, 0, 0, 0]);
+        assert_ne!(first, again); // only the txn differs
+        assert!(same_activation(&first, &again));
+        assert!(repeats_activation(&first, &[0x65, 0, 0, 0], &again, &[0x65, 0, 0, 0]));
+
+        let other_token = activate(9, [0x64, 0, 0, 0]);
+        assert!(!same_activation(&first, &other_token));
+        assert!(!repeats_activation(&first, &[0x65, 0, 0, 0], &other_token, &[0x64, 0, 0, 0]));
+
+        let changed = Message::request(DCM_ACTIVATE)
+            .with(0x01, [3, b'i', b'm', b's'])
+            .with(0x10, [0x65, 0, 0, 0])
+            .with(0x11, [1, 0, 0, 0])
+            .with(0x12, [0, 0, 0, 0])
+            .with(0x13, [0, 0, 0, 0]);
+        assert!(!same_activation(&first, &changed));
+        let extra = Message::request(DCM_ACTIVATE)
+            .with(0x01, [3, b'i', b'm', b's'])
+            .with(0x10, [0x65, 0, 0, 0])
+            .with(0x11, [0, 0, 0, 0])
+            .with(0x12, [0, 0, 0, 0])
+            .with(0x13, [0, 0, 0, 0])
+            .with(0x14, [0]);
+        assert!(!same_activation(&first, &extra));
+
+        assert!(valid_token(&[0x65, 0, 0, 0]));
+        assert!(!valid_token(&[0x65, 0, 0]));
+        assert!(!valid_token(&[0x65, 0, 0, 0, 0]));
+        assert!(!valid_token(&[]));
+        assert!(!repeats_activation(&first, &[0x65, 0, 0, 0], &again, &[0x65, 0, 0]));
+
+        // A request without TLV 0x10 falls back to [0; 4] in on_request, but
+        // must not be treated as a repeat of a [0; 4] token.
+        let no_token = Message::request(DCM_ACTIVATE)
+            .with(0x01, [3, b'i', b'm', b's'])
+            .with(0x11, [0, 0, 0, 0])
+            .with(0x12, [0, 0, 0, 0])
+            .with(0x13, [0, 0, 0, 0]);
+        assert_eq!(no_token.tlv(0x10), None);
+        assert!(!repeats_activation(&no_token, &[0; 4], &no_token, &[0; 4]));
+        assert!(!same_activation(&first, &no_token));
+    }
+
+    #[test]
+    fn reuse_needs_the_same_still_active_address() {
+        let address: IpAddr = Ipv4Addr::new(10, 0, 0, 5).into();
+        assert!(still_active_address(address, address));
+        assert!(!still_active_address(address, Ipv4Addr::new(10, 0, 0, 6).into()));
+        let zero: IpAddr = Ipv4Addr::UNSPECIFIED.into();
+        assert!(!still_active_address(zero, zero));
     }
 }
