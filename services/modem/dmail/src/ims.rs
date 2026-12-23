@@ -246,6 +246,19 @@ fn format_hex_compact(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Compact `(tag:len)` summary of a QMI message's TLVs (omits raw values).
+fn tlv_shapes(msg: &Message) -> String {
+    let shapes: Vec<String> = msg
+        .tlvs()
+        .map(|(tag, val)| format!("{tag:#04x}:{}", val.len()))
+        .collect();
+    if shapes.is_empty() {
+        "none".to_owned()
+    } else {
+        shapes.join(",")
+    }
+}
+
 /// Runs VoLTE for one life of the modem, from the start again a minute after
 /// a failed run. `report` hears every registration change. `parent` is the
 /// data port's netdev, already open and framed.
@@ -756,13 +769,20 @@ impl<'a> Ims<'a> {
                     }
                     IMSA_SERVICES_CHANGED => {
                         let svc = parse_services_changed(&msg);
-                        log(format!(
-                            "IMSA svc ind: voice={}({}) sms={}({})",
-                            service_status_name(svc.voice),
-                            service_tech_name(svc.voice_tech),
-                            service_status_name(svc.sms),
-                            service_tech_name(svc.sms_tech),
-                        ));
+                        if svc.voice.is_none() && svc.sms.is_none() {
+                            log(format!(
+                                "IMSA svc ind: empty (tlvs={})",
+                                tlv_shapes(&msg)
+                            ));
+                        } else {
+                            log(format!(
+                                "IMSA svc ind: voice={}({}) sms={}({})",
+                                service_status_name(svc.voice),
+                                service_tech_name(svc.voice_tech),
+                                service_status_name(svc.sms),
+                                service_tech_name(svc.sms_tech),
+                            ));
+                        }
                     }
                     other => {
                         log(format!("IMSA ind {other:#06x}"));
@@ -827,15 +847,16 @@ impl<'a> Ims<'a> {
                 };
                 let tok_hex = format_hex_compact(&token);
                 log(format!(
-                    "DCM activate: txn={} apn={apn:?} token={tok_hex}",
-                    msg.txn
+                    "DCM activate: txn={} apn={apn:?} req_id={tok_hex} tlvs={}",
+                    msg.txn,
+                    tlv_shapes(&msg)
                 ));
                 match started {
                     Ok(address) => {
                         let family = if address.is_ipv6() { "IPv6" } else { "IPv4" };
                         let handle = self.bearer.as_ref().map_or(0, |b| b.handle);
                         log(format!(
-                            "IMS bearer up, {address} (apn={apn:?} family={family} token={tok_hex} handle={handle:#x})"
+                            "IMS bearer up, {address} (apn={apn:?} family={family} req_id={tok_hex} handle={handle:#x})"
                         ));
                         let reply = answer(&msg, DCM_OK)
                             .with(0x10, [DCM_BEARER])
@@ -846,7 +867,7 @@ impl<'a> Ims<'a> {
                     }
                     Err(e) => {
                         log(format!(
-                            "refusing a bearer (apn={apn:?} token={tok_hex}): {e}"
+                            "refusing a bearer (apn={apn:?} req_id={tok_hex}): {e}"
                         ));
                         self.reply(answer(&msg, DCM_FAILED), from).await
                     }
@@ -881,7 +902,10 @@ impl<'a> Ims<'a> {
                         .map_err(|e| format!("handshake: {e}"))?;
                     self.handshake = Some(end);
                 } else {
-                    log("DCM link address: unparseable TLV");
+                    log(format!(
+                        "DCM link address: unparseable TLV (tlvs={})",
+                        tlv_shapes(&msg)
+                    ));
                 }
                 Ok(())
             }
@@ -913,7 +937,7 @@ impl<'a> Ims<'a> {
     async fn start_bearer(&mut self, token: Vec<u8>) -> Result<IpAddr, String> {
         if let Some(old) = self.bearer.take() {
             log(format!(
-                "stopping previous bearer (handle={:#x} token={})",
+                "stopping previous bearer (handle={:#x} req_id={})",
                 old.handle,
                 format_hex_compact(&old.token)
             ));
@@ -943,7 +967,9 @@ impl<'a> Ims<'a> {
                     let e = result
                         .err()
                         .unwrap_or(Error::Malformed("no session handle"));
-                    refused.push(format!("IPv{family}: {e}, {}", data::end_reason(&reply)));
+                    let why = data::end_reason(&reply);
+                    log(format!("IMS bearer IPv{family} refused: {e}, {why}"));
+                    refused.push(format!("IPv{family}: {e}, {why}"));
                     continue;
                 }
             };
@@ -1106,5 +1132,7 @@ mod tests {
         assert_eq!(service_tech_name(svc.voice_tech), "WWAN");
         assert_eq!(service_status_name(Some(1)), "limited");
         assert_eq!(service_status_name(Some(0)), "no_service");
+        assert_eq!(tlv_shapes(&ind), "0x10:4,0x11:4,0x13:4,0x14:4");
+        assert_eq!(tlv_shapes(&Message::request(IMSA_SERVICES_CHANGED)), "none");
     }
 }
