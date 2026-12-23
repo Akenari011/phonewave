@@ -4,6 +4,9 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddrV6, UdpSocket};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use async_io::{Async, Timer};
@@ -35,6 +38,8 @@ const LINK: &str = "rmnet_ims0";
 const LINK_LOCAL_MUX: u8 = 4;
 const LINK_LOCAL_APN: &str = "linklocal";
 const BEARER_MUX: u8 = 3;
+/// Candidate mux IDs for concurrent IMS bearers; avoids rmnet_data0 (1) and linklocal (4).
+const BEARER_MUX_POOL: &[u8] = &[BEARER_MUX, 5, 6, 7, 8, 9, 10, 11, 12];
 const BEARER_APN: &str = "ims";
 /// The modem profile the bearer runs on.
 const BEARER_PROFILE: u8 = 2;
@@ -495,11 +500,22 @@ impl Drop for Link {
     }
 }
 
-/// The bearer the modem asked for, and the token its request carried.
+/// One active IMS bearer, identified to the modem by `token` (`req_id`)
+/// and isolated on the host/WDS side by its own `mux` and `wds` client.
 struct Bearer {
     wds: Client,
     handle: u32,
     token: Vec<u8>,
+    mux: u8,
+}
+
+fn alloc_bearer_mux(used: &[u8]) -> Option<u8> {
+    BEARER_MUX_POOL.iter().copied().find(|m| !used.contains(m))
+}
+
+fn remove_by_token<T>(items: &mut Vec<T>, token: &[u8], token_of: impl Fn(&T) -> &[u8]) -> Option<T> {
+    let idx = items.iter().position(|item| token_of(item) == token)?;
+    Some(items.swap_remove(idx))
 }
 
 /// When VoLTE is preferred: while IMS is registered, and while an attempt to
@@ -589,7 +605,7 @@ struct Ims<'a> {
     handshake: Option<ModemEnd>,
     hello_fallback_at: Option<Instant>,
     properties_sent: bool,
-    bearer: Option<Bearer>,
+    bearers: Vec<Bearer>,
     txn: u16,
 }
 
@@ -598,7 +614,7 @@ enum Turn {
     Udp(usize),
     Imsa(Message),
     Nas(Message),
-    Bearer(Message),
+    Bearer(Vec<u8>, Message),
     Time,
 }
 
@@ -693,13 +709,37 @@ impl<'a> Ims<'a> {
             handshake: None,
             hello_fallback_at: None,
             properties_sent: false,
-            bearer: None,
+            bearers: Vec::new(),
             txn: 0,
         })
     }
 
+    fn take_bearer(&mut self, token: &[u8]) -> Option<Bearer> {
+        remove_by_token(&mut self.bearers, token, |b| b.token.as_slice())
+    }
+
+    async fn stop_all_bearers(&mut self) {
+        for b in self.bearers.drain(..) {
+            log(format!(
+                "stopping bearer on cleanup (handle={:#x} mux={} req_id={})",
+                b.handle,
+                b.mux,
+                format_hex_compact(&b.token)
+            ));
+            if let Err(e) = data::stop(&b.wds, b.handle).await {
+                log(format!("stopping IMS bearer mux={}: {e}", b.mux));
+            }
+        }
+    }
+
     /// Answers the modem and follows registration until something fails.
     async fn serve(&mut self, report: &impl Fn(Registration)) -> Result<(), String> {
+        let result = self.serve_loop(report).await;
+        self.stop_all_bearers().await;
+        result
+    }
+
+    async fn serve_loop(&mut self, report: &impl Fn(Registration)) -> Result<(), String> {
         let mut dcm_buf = vec![0u8; 65536];
         let mut udp_buf = vec![0u8; 4096];
         let mut attempt = Attempt::start();
@@ -757,17 +797,29 @@ impl<'a> Ims<'a> {
                     };
                     Ok(Turn::Time)
                 };
-                let bearer = async {
-                    match &self.bearer {
-                        Some(b) => b
-                            .wds
-                            .indication()
-                            .await
-                            .map(Turn::Bearer)
-                            .map_err(|e| format!("bearer: {e}")),
-                        None => future::pending().await,
+                let mut bearer_futs: Vec<Pin<Box<dyn Future<Output = Result<Turn, String>> + '_>>> =
+                    self.bearers
+                        .iter()
+                        .map(|b| {
+                            let fut: Pin<Box<dyn Future<Output = Result<Turn, String>> + '_>> =
+                                Box::pin(async move {
+                                    b.wds
+                                        .indication()
+                                        .await
+                                        .map(|m| Turn::Bearer(b.token.clone(), m))
+                                        .map_err(|e| format!("bearer mux={}: {e}", b.mux))
+                                });
+                            fut
+                        })
+                        .collect();
+                let bearer = future::poll_fn(|cx| {
+                    for f in &mut bearer_futs {
+                        if let Poll::Ready(res) = f.as_mut().poll(cx) {
+                            return Poll::Ready(res);
+                        }
                     }
-                };
+                    Poll::Pending
+                });
                 future::or(
                     future::or(future::or(dcm, udp), future::or(imsa, nas)),
                     future::or(bearer, time),
@@ -851,12 +903,17 @@ impl<'a> Ims<'a> {
                         report(r);
                     }
                 }
-                Turn::Bearer(msg) => {
+                Turn::Bearer(token, msg) => {
                     if msg.id == data::WDS_PACKET_SERVICE_STATUS
                         && matches!(data::parse_status(&msg), Some((Status::Disconnected, _)))
-                        && let Some(b) = self.bearer.take()
+                        && let Some(b) = self.take_bearer(&token)
                     {
-                        log("the IMS bearer went down");
+                        log(format!(
+                            "the IMS bearer went down (req_id={} mux={} handle={:#x})",
+                            format_hex_compact(&b.token),
+                            b.mux,
+                            b.handle
+                        ));
                         self.indicate(&b.token, None).await?;
                     }
                 }
@@ -899,11 +956,11 @@ impl<'a> Ims<'a> {
                     tlv_shapes(&msg)
                 ));
                 match started {
-                    Ok(address) => {
+                    Ok((handle, mux, address)) => {
                         let family = if address.is_ipv6() { "IPv6" } else { "IPv4" };
-                        let handle = self.bearer.as_ref().map_or(0, |b| b.handle);
                         log(format!(
-                            "IMS bearer up, {address} (apn={apn:?} family={family} req_id={tok_hex} handle={handle:#x})"
+                            "IMS bearer up, {address} (apn={apn:?} family={family} req_id={tok_hex} mux={mux} handle={handle:#x} active={})",
+                            self.bearers.len()
                         ));
                         let reply = answer(&msg, DCM_OK)
                             .with(0x10, [DCM_BEARER])
@@ -921,15 +978,21 @@ impl<'a> Ims<'a> {
                 }
             }
             DCM_DEACTIVATE => {
+                let token = msg.tlv(0x10).unwrap_or(&[0; 4]).to_vec();
                 let reply = answer(&msg, DCM_OK)
                     .with(0x10, msg.tlv(0x01).unwrap_or(&[DCM_BEARER]).to_vec())
-                    .with(0x11, msg.tlv(0x10).unwrap_or(&[0; 4]).to_vec());
+                    .with(0x11, token.clone());
                 self.reply(reply, from).await?;
-                if let Some(b) = self.bearer.take() {
+                if let Some(b) = self.take_bearer(&token) {
                     if let Err(e) = data::stop(&b.wds, b.handle).await {
-                        log(format!("stopping the IMS bearer: {e}"));
+                        log(format!("stopping the IMS bearer mux={}: {e}", b.mux));
                     }
-                    log("IMS bearer stopped, as the modem asked");
+                    log(format!(
+                        "IMS bearer stopped, as the modem asked (req_id={} mux={} handle={:#x})",
+                        format_hex_compact(&b.token),
+                        b.mux,
+                        b.handle
+                    ));
                     self.indicate(&b.token, None).await?;
                 }
                 Ok(())
@@ -989,22 +1052,28 @@ impl<'a> Ims<'a> {
         Ok(())
     }
 
-    /// Step 4: starts the bearer; its address. IPv6 first: Iliad refuses
-    /// IPv4 on its IMS profile (nx809j, 2026-11-02).
-    async fn start_bearer(&mut self, token: Vec<u8>) -> Result<IpAddr, String> {
-        if let Some(old) = self.bearer.take() {
+    /// Step 4: starts a bearer keyed by `token` on its own mux ID and WDS client.
+    /// Replaces an existing bearer only when `token` matches; distinct `req_id`
+    /// bearers stay alive concurrently. IPv6 first: Iliad refuses IPv4 on its
+    /// IMS profile (nx809j, 2026-11-02).
+    async fn start_bearer(&mut self, token: Vec<u8>) -> Result<(u32, u8, IpAddr), String> {
+        if let Some(old) = self.take_bearer(&token) {
             log(format!(
-                "stopping previous bearer (handle={:#x} req_id={})",
+                "replacing same-req_id bearer (handle={:#x} mux={} req_id={})",
                 old.handle,
+                old.mux,
                 format_hex_compact(&old.token)
             ));
             let _ = data::stop(&old.wds, old.handle).await;
         }
+        let used: Vec<u8> = self.bearers.iter().map(|b| b.mux).collect();
+        let mux = alloc_bearer_mux(&used)
+            .ok_or_else(|| "no free IMS bearer mux ID".to_owned())?;
         let mut refused = Vec::new();
         for family in [IPV6, IPV4] {
             let wds = wds_on(
                 self.endpoint,
-                BEARER_MUX,
+                mux,
                 data::SUBSCRIPTION_PRIMARY,
                 family,
             )
@@ -1025,15 +1094,20 @@ impl<'a> Ims<'a> {
                         .err()
                         .unwrap_or(Error::Malformed("no session handle"));
                     let why = data::end_reason(&reply);
-                    log(format!("IMS bearer IPv{family} refused: {e}, {why}"));
+                    log(format!("IMS bearer mux={mux} IPv{family} refused: {e}, {why}"));
                     refused.push(format!("IPv{family}: {e}, {why}"));
                     continue;
                 }
             };
             match bearer_address(&wds, family).await {
                 Ok(address) => {
-                    self.bearer = Some(Bearer { wds, handle, token });
-                    return Ok(address);
+                    self.bearers.push(Bearer {
+                        wds,
+                        handle,
+                        token,
+                        mux,
+                    });
+                    return Ok((handle, mux, address));
                 }
                 Err(e) => {
                     let _ = data::stop(&wds, handle).await;
@@ -1215,5 +1289,33 @@ mod tests {
         assert_eq!(next_wake(None, Some(t1)), Some(t1));
         assert_eq!(next_wake(Some(t2), None), Some(t2));
         assert_eq!(next_wake(None, None), None);
+    }
+
+    #[test]
+    fn allocates_distinct_bearer_mux_and_removes_by_req_id() {
+        assert_eq!(alloc_bearer_mux(&[]), Some(3));
+        assert_eq!(alloc_bearer_mux(&[3]), Some(5));
+        assert_eq!(alloc_bearer_mux(&[3, 5]), Some(6));
+        assert_eq!(alloc_bearer_mux(&[1, 3, 4]), Some(5));
+        assert_eq!(alloc_bearer_mux(&[5]), Some(3));
+        assert_eq!(alloc_bearer_mux(BEARER_MUX_POOL), None);
+        assert!(!BEARER_MUX_POOL.contains(&1));
+        assert!(!BEARER_MUX_POOL.contains(&LINK_LOCAL_MUX));
+
+        let mut items = vec![
+            (vec![0x65u8, 0, 0, 0], 3u8),
+            (vec![0x64u8, 0, 0, 0], 5u8),
+        ];
+        assert_eq!(
+            remove_by_token(&mut items, &[0x99, 0, 0, 0], |(t, _)| t.as_slice()),
+            None
+        );
+        assert_eq!(items.len(), 2);
+        let removed = remove_by_token(&mut items, &[0x64, 0, 0, 0], |(t, _)| t.as_slice());
+        assert_eq!(removed, Some((vec![0x64u8, 0, 0, 0], 5u8)));
+        assert_eq!(items, vec![(vec![0x65u8, 0, 0, 0], 3u8)]);
+        // Re-allocating after removing 64000000 reuses mux 5 while 65000000 keeps mux 3.
+        let used: Vec<u8> = items.iter().map(|(_, m)| *m).collect();
+        assert_eq!(alloc_bearer_mux(&used), Some(5));
     }
 }
