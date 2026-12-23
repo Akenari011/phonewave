@@ -1014,30 +1014,39 @@ static int gf_save_template(struct gf_ctx *g, uint32_t gid, uint32_t fid)
 	return 0;
 }
 
+static int gf_auth_failed(const char *stage, int rc)
+{
+	fprintf(stderr, "gf3626-worker: authorize failed stage=%s rc=%d\n", stage, rc);
+	return rc;
+}
+
 static int gf_authorize(struct gf_ctx *g, uint8_t hat_out[GF_HAT_SIZE])
 {
+	const char *stage = "pre_invoke";
 	uint8_t pre[GF_LEN_PRE_ENROLL] = { 0 };
 	int st = gf_invoke(g, GF_CMD_PRE_ENROLL, pre, sizeof(pre));
-	if (st != 0) {
-		fprintf(stderr, "gf3626-worker: pre_enroll failed: %d\n", st);
-		return st < 0 ? st : -EIO;
-	}
+	if (st != 0)
+		return gf_auth_failed(stage, st < 0 ? st : -EIO);
 	uint64_t challenge = gf_get64(pre + GF_TA_HDR_SIZE);
 	if (!challenge)
-		return -EPROTO;
+		return gf_auth_failed("challenge_missing", -EPROTO);
 
 	int rc;
 	if (authorization_available()) {
+		stage = "authorization_service";
 		rc = worker_authorize(NULL, challenge, hat_out);
 	} else {
+		stage = "bridge_control";
 		if (fprintf(g->records, "UFW1 challenge %llu\n",
 			    (unsigned long long)challenge) < 0 ||
 		    fflush(g->records))
-			return -EPIPE;
+			return gf_auth_failed(stage, -EPIPE);
 		char line[16];
 		rc = read_control_line(g, line, sizeof(line), 30000);
 		if (!rc && strcmp(line, "hat"))
 			rc = -ENOKEY;
+		if (!rc)
+			stage = "bridge_read";
 		size_t used = 0;
 		int64_t deadline = monotonic_ms() + 30000;
 		while (!rc && used < GF_HAT_SIZE) {
@@ -1071,9 +1080,11 @@ static int gf_authorize(struct gf_ctx *g, uint8_t hat_out[GF_HAT_SIZE])
 				used += (size_t)n;
 		}
 	}
-	if (rc)
+	if (rc) {
 		explicit_bzero(hat_out, GF_HAT_SIZE);
-	return rc;
+		return gf_auth_failed(stage, rc);
+	}
+	return 0;
 }
 
 static int gf_enroll_failed(const char *stage, int rc)
