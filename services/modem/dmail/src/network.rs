@@ -339,20 +339,43 @@ pub const VOICE_CS_ONLY: u32 = 0;
 pub const VOICE_PS_ONLY: u32 = 1;
 pub const VOICE_CS_PREFERRED: u32 = 2;
 pub const VOICE_PS_PREFERRED: u32 = 3;
+/// Service domain preference, TLV 0x18 of Get and Set System Selection
+/// Preference: a u32.
+pub const SERVICE_DOMAIN_CS_ONLY: u32 = 0;
+pub const SERVICE_DOMAIN_PS_ONLY: u32 = 1;
+pub const SERVICE_DOMAIN_CS_PS: u32 = 2;
+pub const SERVICE_DOMAIN_PS_ATTACH: u32 = 3;
+pub const SERVICE_DOMAIN_PS_DETACH: u32 = 4;
 /// Settings changed with this last until the modem restarts.
 const UNTIL_POWER_CYCLE: u8 = 0;
 
-/// The usage and voice domain preference dmail keeps: data-centric while IMS
-/// is off, voice-centric while IMS registers or is registered. Voice over PS
-/// is preferred either way: CS preferred makes the modem leave 5G SA/NSA for
-/// a circuit-switched voice domain (bixi, 2026-12-22).
-pub fn wanted_voice_preference(ims_active: bool) -> (u32, u32) {
-    let usage = if ims_active {
-        VOICE_CENTRIC
-    } else {
-        DATA_CENTRIC
-    };
-    (usage, VOICE_PS_PREFERRED)
+/// The System Selection Preference fields dmail reads and sets: usage
+/// setting, voice domain preference and service domain preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoicePreference {
+    /// Get TLV 0x1f, Set TLV 0x21.
+    pub usage: Option<u32>,
+    /// Get TLV 0x20, Set TLV 0x23.
+    pub voice: Option<u32>,
+    /// Get and Set TLV 0x18.
+    pub service_domain: Option<u32>,
+}
+
+/// The preference dmail keeps: data-centric while IMS is off, voice-centric
+/// while IMS registers or is registered. Voice over PS is preferred and the
+/// service domain is PS only either way: CS preferred makes the modem leave
+/// 5G SA/NSA for a circuit-switched voice domain (bixi, 2026-12-22); service
+/// domain PS only stops NR5G SA/NSA falling back to LTE (bixi, 2026-12-23).
+pub fn wanted_voice_preference(ims_active: bool) -> VoicePreference {
+    VoicePreference {
+        usage: Some(if ims_active {
+            VOICE_CENTRIC
+        } else {
+            DATA_CENTRIC
+        }),
+        voice: Some(VOICE_PS_PREFERRED),
+        service_domain: Some(SERVICE_DOMAIN_PS_ONLY),
+    }
 }
 
 pub fn usage_name(usage: Option<u32>) -> &'static str {
@@ -375,36 +398,72 @@ pub fn voice_domain_name(voice: Option<u32>) -> &'static str {
     }
 }
 
-/// Reads usage (voice or data centric) and voice domain preference from a
-/// Get System Selection Preference reply.
-pub fn parse_voice_preference(msg: &Message) -> (Option<u32>, Option<u32>) {
+pub fn service_domain_name(service: Option<u32>) -> &'static str {
+    match service {
+        Some(SERVICE_DOMAIN_CS_ONLY) => "CS only",
+        Some(SERVICE_DOMAIN_PS_ONLY) => "PS only",
+        Some(SERVICE_DOMAIN_CS_PS) => "CS + PS",
+        Some(SERVICE_DOMAIN_PS_ATTACH) => "PS attach",
+        Some(SERVICE_DOMAIN_PS_DETACH) => "PS detach",
+        Some(_) => "unknown",
+        None => "unset",
+    }
+}
+
+/// The preference as log text, e.g. "data centric, PS preferred, service
+/// domain: PS only".
+pub fn voice_preference_text(preference: &VoicePreference) -> String {
+    format!(
+        "{}, {}, service domain: {}",
+        usage_name(preference.usage),
+        voice_domain_name(preference.voice),
+        service_domain_name(preference.service_domain),
+    )
+}
+
+/// Reads usage (voice or data centric), voice domain preference and service
+/// domain preference from a Get System Selection Preference reply.
+pub fn parse_voice_preference(msg: &Message) -> VoicePreference {
     let word = |t| match msg.tlv(t) {
         Some(&[a, b, c, d]) => Some(u32::from_le_bytes([a, b, c, d])),
         _ => None,
     };
-    (word(0x1f), word(0x20))
+    VoicePreference {
+        usage: word(0x1f),
+        voice: word(0x20),
+        service_domain: word(0x18),
+    }
 }
 
-/// Usage (voice or data centric) and voice domain preference.
-pub async fn voice_preference(nas: &Client) -> Result<(Option<u32>, Option<u32>), Error> {
+/// Usage, voice domain and service domain preference.
+pub async fn voice_preference(nas: &Client) -> Result<VoicePreference, Error> {
     let reply = nas
         .call(Message::request(SELECTION_PREFERENCE), TIMEOUT)
         .await?;
     Ok(parse_voice_preference(&reply))
 }
 
-/// The Set System Selection Preference request for usage and voice domain
-/// preference, until the modem restarts.
-pub fn voice_preference_request(usage: u32, voice: u32) -> Message {
-    Message::request(SET_SELECTION_PREFERENCE)
+/// The Set System Selection Preference request for usage, voice domain and
+/// service domain preference, until the modem restarts. The service domain
+/// is always PS only (TLV 0x18, a u32): it keeps NR5G SA/NSA from falling
+/// back to LTE.
+pub fn voice_preference_request(preference: &VoicePreference) -> Message {
+    let mut msg = Message::request(SET_SELECTION_PREFERENCE)
         .with(0x17, [UNTIL_POWER_CYCLE])
-        .with(0x21, usage.to_le_bytes())
-        .with(0x23, voice.to_le_bytes())
+        .with(0x18, SERVICE_DOMAIN_PS_ONLY.to_le_bytes());
+    if let Some(usage) = preference.usage {
+        msg = msg.with(0x21, usage.to_le_bytes());
+    }
+    if let Some(voice) = preference.voice {
+        msg = msg.with(0x23, voice.to_le_bytes());
+    }
+    msg
 }
 
-/// Sets usage and voice domain preference until the modem restarts.
-pub async fn set_voice_preference(nas: &Client, usage: u32, voice: u32) -> Result<(), Error> {
-    nas.call(voice_preference_request(usage, voice), TIMEOUT)
+/// Sets usage, voice domain and service domain preference until the modem
+/// restarts.
+pub async fn set_voice_preference(nas: &Client, preference: &VoicePreference) -> Result<(), Error> {
+    nas.call(voice_preference_request(preference), TIMEOUT)
         .await
         .map(drop)
 }
@@ -800,29 +859,66 @@ mod tests {
     }
 
     #[test]
-    fn voice_preference_keeps_ps_preferred() {
+    fn voice_preference_keeps_ps_preferred_and_ps_only() {
+        let off = wanted_voice_preference(false);
         assert_eq!(
-            wanted_voice_preference(false),
-            (DATA_CENTRIC, VOICE_PS_PREFERRED)
+            (off.usage, off.voice, off.service_domain),
+            (
+                Some(DATA_CENTRIC),
+                Some(VOICE_PS_PREFERRED),
+                Some(SERVICE_DOMAIN_PS_ONLY)
+            )
         );
+        let on = wanted_voice_preference(true);
         assert_eq!(
-            wanted_voice_preference(true),
-            (VOICE_CENTRIC, VOICE_PS_PREFERRED)
+            (on.usage, on.voice, on.service_domain),
+            (
+                Some(VOICE_CENTRIC),
+                Some(VOICE_PS_PREFERRED),
+                Some(SERVICE_DOMAIN_PS_ONLY)
+            )
         );
-        // QMI NAS enum values: data centric 2, PS preferred 3.
+        // QMI NAS enum values: data centric 2, PS preferred 3, service
+        // domain PS only 1.
         assert_eq!((DATA_CENTRIC, VOICE_PS_PREFERRED), (2, 3));
+        assert_eq!(SERVICE_DOMAIN_PS_ONLY, 1);
 
-        let request = voice_preference_request(DATA_CENTRIC, VOICE_PS_PREFERRED);
+        let request = voice_preference_request(&off);
         assert_eq!(request.tlv(0x17), Some(&[0u8][..])); // until power cycle
+        assert_eq!(request.tlv(0x18), Some(&[1u8, 0, 0, 0][..]));
         assert_eq!(request.tlv(0x21), Some(&[2u8, 0, 0, 0][..]));
         assert_eq!(request.tlv(0x23), Some(&[3u8, 0, 0, 0][..]));
+        // Mode preference is left alone: no NR5G-only lock.
+        assert_eq!(request.tlv(0x11), None);
 
         let reply = Message::request(SELECTION_PREFERENCE)
             .with(0x1f, DATA_CENTRIC.to_le_bytes())
+            .with(0x20, VOICE_PS_PREFERRED.to_le_bytes())
+            .with(0x18, SERVICE_DOMAIN_PS_ONLY.to_le_bytes());
+        let got = parse_voice_preference(&reply);
+        assert_eq!(
+            (got.usage, got.voice, got.service_domain),
+            (Some(2), Some(3), Some(1))
+        );
+        assert_eq!(usage_name(got.usage), "data centric");
+        assert_eq!(voice_domain_name(got.voice), "PS preferred");
+        assert_eq!(service_domain_name(got.service_domain), "PS only");
+        assert_eq!(
+            voice_preference_text(&got),
+            "data centric, PS preferred, service domain: PS only"
+        );
+    }
+
+    #[test]
+    fn voice_preference_reads_missing_service_domain_as_unset() {
+        let reply = Message::request(SELECTION_PREFERENCE)
+            .with(0x1f, DATA_CENTRIC.to_le_bytes())
             .with(0x20, VOICE_PS_PREFERRED.to_le_bytes());
-        assert_eq!(parse_voice_preference(&reply), (Some(2), Some(3)));
-        assert_eq!(usage_name(Some(2)), "data centric");
-        assert_eq!(voice_domain_name(Some(3)), "PS preferred");
+        let got = parse_voice_preference(&reply);
+        assert_eq!(got.service_domain, None);
+        assert_eq!(service_domain_name(got.service_domain), "unset");
+        assert_ne!(got, wanted_voice_preference(false));
+        assert_eq!(service_domain_name(Some(SERVICE_DOMAIN_CS_PS)), "CS + PS");
     }
 
     #[test]

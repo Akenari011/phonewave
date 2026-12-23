@@ -552,14 +552,13 @@ async fn configure(m: &Modem, radio_enabled: bool) -> Result<(), (&'static str, 
             .map_err(|e| ("going low power", e))?;
     }
     // Until IMS registers: see DESIGN.md, Boot, step 4.
-    let (usage, voice) = network::wanted_voice_preference(false);
-    network::set_voice_preference(&m.nas, usage, voice)
+    let want = network::wanted_voice_preference(false);
+    network::set_voice_preference(&m.nas, &want)
         .await
         .map_err(|e| ("voice preference", e))?;
     log(format!(
-        "voice preference: {}, {} (until power cycle)",
-        network::usage_name(Some(usage)),
-        network::voice_domain_name(Some(voice)),
+        "voice preference: {} (until power cycle)",
+        network::voice_preference_text(&want),
     ));
     network::report_changes(&m.nas)
         .await
@@ -1304,8 +1303,9 @@ impl Life {
     }
 
     /// VoLTE preferred while IMS is registered or trying to; data-centric
-    /// otherwise, with PS voice preferred either way so the modem does not
-    /// leave 5G SA/NSA for a circuit-switched voice domain (bixi, 2026-12-22).
+    /// otherwise, with PS voice preferred and service domain PS only either
+    /// way so the modem does not leave 5G SA/NSA for a circuit-switched
+    /// voice domain (bixi, 2026-12-22) or fall back to LTE (bixi, 2026-12-23).
     /// The carrier profile loads once the SIM opens and sets its own
     /// preference; dmail follows selection preference indications and puts
     /// this back. See DESIGN.md, Boot, step 4, and VoLTE.
@@ -1313,16 +1313,14 @@ impl Life {
         let nas = &self.m.nas;
         let want = network::wanted_voice_preference(self.ims != Registration::Off);
         match network::voice_preference(nas).await {
-            Ok((usage, voice)) if (usage, voice) == (Some(want.0), Some(want.1)) => {}
-            Ok((usage, voice)) => {
+            Ok(got) if got == want => {}
+            Ok(got) => {
                 log(format!(
-                    "voice preference was {}, {}; setting {}, {}",
-                    network::usage_name(usage),
-                    network::voice_domain_name(voice),
-                    network::usage_name(Some(want.0)),
-                    network::voice_domain_name(Some(want.1)),
+                    "voice preference was {}; setting {}",
+                    network::voice_preference_text(&got),
+                    network::voice_preference_text(&want),
                 ));
-                if let Err(e) = network::set_voice_preference(nas, want.0, want.1).await {
+                if let Err(e) = network::set_voice_preference(nas, &want).await {
                     log(format!("voice preference: {e}"));
                 }
             }

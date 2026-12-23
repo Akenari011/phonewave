@@ -195,11 +195,13 @@ async fn status() -> Result {
     let s = network::serving(&nas).await?;
     let shown = network::shown_network(&nas, &s).await?;
     println!("network: {}", network_line(&s, shown));
-    let (usage, voice) = network::voice_preference(&nas).await?;
+    let pref = network::voice_preference(&nas).await?;
     println!(
-        "voice preference: {}, {} (usage {usage:?}, voice domain {voice:?})",
-        network::usage_name(usage),
-        network::voice_domain_name(voice),
+        "voice preference: {} (usage {:?}, voice domain {:?}, service domain {:?})",
+        network::voice_preference_text(&pref),
+        pref.usage,
+        pref.voice,
+        pref.service_domain,
     );
     if let Some((mcc, mnc, name)) = &s.plmn {
         println!("operator: {name} ({mcc}-{mnc:02})");
@@ -264,18 +266,20 @@ async fn watch() -> Result {
     }
 }
 
-/// VoLTE on: voice centric, voice over PS preferred. Off: data centric, PS
-/// preferred, what dmail keeps while IMS is off. Lasts until the modem
-/// restarts.
+/// VoLTE on: voice centric, voice over PS preferred, service domain PS only.
+/// Off: data centric, PS preferred, service domain PS only, what dmail keeps
+/// while IMS is off. Lasts until the modem restarts.
 async fn volte(on: bool) -> Result {
     let nas = client(service::NAS).await?;
-    let (usage, voice) = network::wanted_voice_preference(on);
-    network::set_voice_preference(&nas, usage, voice).await?;
-    let (usage, voice) = network::voice_preference(&nas).await?;
+    let want = network::wanted_voice_preference(on);
+    network::set_voice_preference(&nas, &want).await?;
+    let pref = network::voice_preference(&nas).await?;
     println!(
-        "voice preference: {}, {} (usage {usage:?}, voice domain {voice:?})",
-        network::usage_name(usage),
-        network::voice_domain_name(voice),
+        "voice preference: {} (usage {:?}, voice domain {:?}, service domain {:?})",
+        network::voice_preference_text(&pref),
+        pref.usage,
+        pref.voice,
+        pref.service_domain,
     );
     Ok(())
 }

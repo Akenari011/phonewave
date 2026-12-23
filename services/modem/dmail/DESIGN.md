@@ -50,9 +50,11 @@ needs it, the rmnet link needs CAP_NET_ADMIN, and it opens QRTR sockets.
 2. dmail waits for the QRTR services it uses: DMS, UIM, NAS, WDS, WMS, DPM,
    WDA, Voice. Not all of them within 30 s: `failed`.
 3. DMS: operating mode online.
-4. NAS: usage data-centric, voice over PS preferred, until the modem
-   restarts. PS preferred keeps the modem from leaving 5G SA/NSA for a
-   circuit-switched voice domain (bixi, 2026-12-22). The carrier profile the
+4. NAS: usage data-centric, voice over PS preferred, service domain PS only,
+   until the modem restarts. PS preferred keeps the modem from leaving 5G
+   SA/NSA for a circuit-switched voice domain (bixi, 2026-12-22). Service
+   domain PS only (TLV 0x18, u32 1) stops NR5G SA/NSA falling back to LTE
+   about 30 s after registering (bixi, 2026-12-23). The carrier profile the
    modem picks (Iliad's VoLTE one on aston) makes it voice-centric with VoLTE
    preferred. While IMS is not running, the network then rejects packet
    service with cause 7 about a minute after each LTE attach. Data-centric it
@@ -370,8 +372,9 @@ So VoLTE is preferred while IMS is registered and during an attempt to
 register: 10 minutes from the start, and again whenever registration drops.
 An attempt ends early when the network refuses packet service (causes 7, 8,
 14). After an attempt that failed, the modem is data-centric with PS preferred
-(Boot, step 4) and dmail tries again 10 minutes later, then 20, 40 and every
-60. From a fresh start the modem asked for the bearer at once and
+and service domain PS only (Boot, step 4) and dmail tries again 10 minutes
+later, then 20, 40 and every 60. From a fresh start the modem asked for the
+bearer at once and
 registered 0.6 s after it came up. After a refused bearer or a dmail restart
 it waited 2, 3, then 5 minutes, longer each time. VoLTE preferred while it
 waited drew no reject.
