@@ -18,6 +18,8 @@
 # Build options (m4 -I services/audio/topology ...):
 #   -D TDM_NSLOTS=8 -D TDM_SLOT_MASK=0xff   switches SECONDARY_TDM_RX_0 to 8-slot TDM
 #     using upstream subgraph-device-tdm-playback-sal.m4 (with 8ch L/R MFC table).
+#     The DTS dai-tdm-slot-num / dai-tdm-slot-rx-mask must also be 8 slots
+#     (q6tdm_set_tdm_slot overrides the endpoint's slots/mask from DT).
 #   -D TDM_SYNC_MODE=0 / -D TDM_INVERT=1 / -D TDM_DELAY=1 override TDM framing.
 include(`audioreach/audioreach.m4')
 include(`audioreach/stream-subgraph.m4')
@@ -72,10 +74,10 @@ AR_MODULE_TDM_SINK(1, 1, 1, 0x00006061, 1, 0, 1, 0,
 	TDM_SLOT_MASK, TDM_NSLOTS, 32,
 	TDM_SYNC_MODE, TDM_INVERT, TDM_DELAY,
 	AUDIO_IF_LANE_MASK_1, `Secondary TDM0', NONE_IID)
-SectionGraph."device40.1 SECONDARY_TDM_RX_0 Graph" {
+SectionGraph."device40.1 `SECONDARY_TDM_RX_0' Graph" {
 	index "1"
 	lines [
-		"device40.sal1, , SECONDARY_TDM_RX_0 Audio Mixer"
+		"device40.sal1, , `SECONDARY_TDM_RX_0' Audio Mixer"
 		"device40.mfc1, , device40.sal1"
 		"device40.logger1, , device40.mfc1"
 		"device40.tdm_rx1, , device40.logger1"
