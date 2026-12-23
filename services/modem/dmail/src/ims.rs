@@ -47,6 +47,7 @@ const NO_PROFILE: u8 = 0xff;
 /// WDS's verbose end reason kind "internal" and its invalid profile id reason.
 const VERBOSE_INTERNAL: u16 = 2;
 const VERBOSE_INVALID_PROFILE_ID: u16 = 235;
+const VERBOSE_CALL_ALREADY_PRESENT: u16 = 236;
 
 const SUBSCRIPTION_NONE: u32 = 0xff;
 const IPV4: u8 = 4;
@@ -504,6 +505,13 @@ fn invalid_profile_id(reply: &Message) -> bool {
         && data::end_reason(reply).verbose == Some((VERBOSE_INTERNAL, VERBOSE_INVALID_PROFILE_ID))
 }
 
+/// Whether a WDS Start reply is the explicit call-already-present failure
+/// (verbose end reason type internal 2, reason 236).
+fn call_already_present(reply: &Message) -> bool {
+    reply.result().is_err()
+        && data::end_reason(reply).verbose == Some((VERBOSE_INTERNAL, VERBOSE_CALL_ALREADY_PRESENT))
+}
+
 /// The modem's req_id token: exactly the four bytes it sends in TLV 0x10.
 fn valid_token(token: &[u8]) -> bool {
     token.len() == 4
@@ -555,12 +563,14 @@ impl Drop for Link {
     }
 }
 
-/// One active IMS bearer, identified to the modem by `token` (`req_id`)
-/// and isolated on the host/WDS side by its own `mux` and `wds` client.
+/// One physical IMS bearer on its own `mux` and `wds` client, leased to the
+/// modem by its primary `token` (`req_id`) plus any `aliases` that WDS
+/// reported as internal 236 (call already present) and were allowed to share.
 struct Bearer {
     wds: Client,
     handle: u32,
     token: Vec<u8>,
+    aliases: Vec<Vec<u8>>,
     mux: u8,
     family: u8,
     address: IpAddr,
@@ -576,6 +586,40 @@ fn alloc_bearer_mux(used: &[u8]) -> Option<u8> {
 fn remove_by_token<T>(items: &mut Vec<T>, token: &[u8], token_of: impl Fn(&T) -> &[u8]) -> Option<T> {
     let idx = items.iter().position(|item| token_of(item) == token)?;
     Some(items.swap_remove(idx))
+}
+
+/// Adds req_id `token` as an extra lease on one physical bearer. Idempotent:
+/// neither the primary token nor an existing alias is added twice.
+fn add_lease(primary: &[u8], aliases: &mut Vec<Vec<u8>>, token: &[u8]) -> bool {
+    if token == primary || aliases.iter().any(|t| t.as_slice() == token) {
+        return false;
+    }
+    aliases.push(token.to_vec());
+    true
+}
+
+/// Releases `token`'s lease from one physical bearer. When the primary token
+/// itself leaves while aliases remain, promotes the first alias into
+/// `primary`. Returns the remaining lease count, or None when `token` held
+/// no lease on this bearer.
+fn release_lease(primary: &mut Vec<u8>, aliases: &mut Vec<Vec<u8>>, token: &[u8]) -> Option<usize> {
+    if token == primary {
+        if aliases.is_empty() {
+            return Some(0);
+        }
+        *primary = aliases.remove(0);
+    } else {
+        let pos = aliases.iter().position(|t| t.as_slice() == token)?;
+        aliases.remove(pos);
+    }
+    Some(1 + aliases.len())
+}
+
+/// Every req_id currently leasing one physical bearer (no duplicates).
+fn all_leases(primary: &[u8], aliases: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    std::iter::once(primary.to_vec())
+        .chain(aliases.iter().cloned())
+        .collect()
 }
 
 /// When VoLTE is preferred: while IMS is registered, and while an attempt to
@@ -774,22 +818,59 @@ impl<'a> Ims<'a> {
         })
     }
 
-    fn take_bearer(&mut self, token: &[u8]) -> Option<Bearer> {
-        remove_by_token(&mut self.bearers, token, |b| b.token.as_slice())
-    }
-
     async fn stop_all_bearers(&mut self) {
         for b in self.bearers.drain(..) {
             log(format!(
-                "stopping bearer on cleanup (handle={:#x} mux={} req_id={})",
+                "stopping bearer on cleanup (handle={:#x} mux={} req_id={} leases={})",
                 b.handle,
                 b.mux,
-                format_hex_compact(&b.token)
+                format_hex_compact(&b.token),
+                1 + b.aliases.len()
             ));
             if let Err(e) = data::stop(&b.wds, b.handle).await {
                 log(format!("stopping IMS bearer mux={}: {e}", b.mux));
             }
         }
+    }
+
+    /// Drops `token`'s lease on whichever physical bearer holds it. Stops and
+    /// removes that physical bearer only when its last lease goes away.
+    /// Returns true when `token` held a lease.
+    async fn drop_lease(&mut self, token: &[u8]) -> bool {
+        let Some(idx) = self
+            .bearers
+            .iter()
+            .position(|b| b.token == token || b.aliases.iter().any(|t| t == token))
+        else {
+            return false;
+        };
+        let remaining = {
+            let b = &mut self.bearers[idx];
+            release_lease(&mut b.token, &mut b.aliases, token)
+        };
+        if remaining == Some(0) {
+            if let Some(b) = remove_by_token(&mut self.bearers, token, |b| b.token.as_slice()) {
+                log(format!(
+                    "IMS bearer last lease released (req_id={} mux={} handle={:#x}); stopping",
+                    format_hex_compact(token),
+                    b.mux,
+                    b.handle
+                ));
+                if let Err(e) = data::stop(&b.wds, b.handle).await {
+                    log(format!("stopping the IMS bearer mux={}: {e}", b.mux));
+                }
+            }
+        } else {
+            let b = &self.bearers[idx];
+            log(format!(
+                "IMS bearer lease released (req_id={} mux={} handle={:#x} remaining={})",
+                format_hex_compact(token),
+                b.mux,
+                b.handle,
+                remaining.unwrap_or(1)
+            ));
+        }
+        true
     }
 
     /// Answers the modem and follows registration until something fails.
@@ -966,15 +1047,26 @@ impl<'a> Ims<'a> {
                 Turn::Bearer(token, msg) => {
                     if msg.id == data::WDS_PACKET_SERVICE_STATUS
                         && matches!(data::parse_status(&msg), Some((Status::Disconnected, _)))
-                        && let Some(b) = self.take_bearer(&token)
                     {
+                        let Some(idx) = self
+                            .bearers
+                            .iter()
+                            .position(|b| {
+                                b.token == token || b.aliases.iter().any(|t| t.as_slice() == token)
+                            })
+                        else {
+                            continue;
+                        };
+                        let b = self.bearers.remove(idx);
                         log(format!(
                             "the IMS bearer went down (req_id={} mux={} handle={:#x})",
                             format_hex_compact(&b.token),
                             b.mux,
                             b.handle
                         ));
-                        self.indicate(&b.token, None).await?;
+                        for leased in all_leases(&b.token, &b.aliases) {
+                            self.indicate(&leased, None).await?;
+                        }
                     }
                 }
             }
@@ -1011,9 +1103,12 @@ impl<'a> Ims<'a> {
                 };
                 let tok_hex = format_hex_compact(&token);
                 log(format!(
-                    "DCM activate: txn={} apn={apn:?} req_id={tok_hex} tlvs={}",
+                    "DCM activate: txn={} apn={apn:?} req_id={tok_hex} tlvs={} 0x11={:?} 0x12={:?} 0x13={:?}",
                     msg.txn,
-                    tlv_shapes(&msg)
+                    tlv_shapes(&msg),
+                    u32_tlv(&msg, 0x11),
+                    u32_tlv(&msg, 0x12),
+                    u32_tlv(&msg, 0x13)
                 ));
                 match started {
                     Ok((handle, mux, address, mode, reused)) => {
@@ -1044,17 +1139,10 @@ impl<'a> Ims<'a> {
                     .with(0x10, msg.tlv(0x01).unwrap_or(&[DCM_BEARER]).to_vec())
                     .with(0x11, token.clone());
                 self.reply(reply, from).await?;
-                if let Some(b) = self.take_bearer(&token) {
-                    if let Err(e) = data::stop(&b.wds, b.handle).await {
-                        log(format!("stopping the IMS bearer mux={}: {e}", b.mux));
-                    }
-                    log(format!(
-                        "IMS bearer stopped, as the modem asked (req_id={} mux={} handle={:#x})",
-                        format_hex_compact(&b.token),
-                        b.mux,
-                        b.handle
-                    ));
-                    self.indicate(&b.token, None).await?;
+                if self.drop_lease(&token).await {
+                    // Down indication is for the deactivated req_id only;
+                    // other leases on the same bearer stay up.
+                    self.indicate(&token, None).await?;
                 }
                 Ok(())
             }
@@ -1113,10 +1201,12 @@ impl<'a> Ims<'a> {
         Ok(())
     }
 
-    /// Step 4: starts a bearer keyed by `token` on its own mux ID and WDS client.
-    /// Replaces an existing bearer only when `token` matches; distinct `req_id`
-    /// bearers stay alive concurrently. IPv6 first: Iliad refuses IPv4 on its
-    /// IMS profile (nx809j, 2026-11-02).
+    /// Step 4: starts a physical bearer on its own mux ID and WDS client.
+    /// Exact repeats of a live primary activation reuse it; an explicit
+    /// internal 236 (call already present) on a family with a live bearer
+    /// shares that bearer for `token` as an extra lease without stopping any
+    /// handle. IPv6 first: Iliad refuses IPv4 on its IMS profile (nx809j,
+    /// 2026-11-02).
     async fn start_bearer(
         &mut self,
         msg: &Message,
@@ -1125,15 +1215,7 @@ impl<'a> Ims<'a> {
         if let Some((handle, mux, address, mode)) = self.reuse_bearer(msg, &token).await {
             return Ok((handle, mux, address, mode, true));
         }
-        if let Some(old) = self.take_bearer(&token) {
-            log(format!(
-                "replacing same-req_id bearer (handle={:#x} mux={} req_id={})",
-                old.handle,
-                old.mux,
-                format_hex_compact(&old.token)
-            ));
-            let _ = data::stop(&old.wds, old.handle).await;
-        }
+        let _ = self.drop_lease(&token).await;
         let used: Vec<u8> = self.bearers.iter().map(|b| b.mux).collect();
         let mux = alloc_bearer_mux(&used)
             .ok_or_else(|| "no free IMS bearer mux ID".to_owned())?;
@@ -1171,6 +1253,43 @@ impl<'a> Ims<'a> {
                     log(format!(
                         "IMS bearer mux={mux} IPv{family} refused (mode={mode}): {e}, {why}"
                     ));
+                    if call_already_present(&reply) {
+                        let candidates: Vec<usize> = self
+                            .bearers
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, b)| b.family == family)
+                            .map(|(i, _)| i)
+                            .collect();
+                        let mut shared = None;
+                        for idx in candidates {
+                            let queried = bearer_address(
+                                &self.bearers[idx].wds,
+                                self.bearers[idx].family,
+                            )
+                            .await;
+                            if let Ok(address) = queried
+                                && still_active_address(self.bearers[idx].address, address)
+                            {
+                                shared = Some((idx, address));
+                                break;
+                            }
+                        }
+                        if let Some((idx, address)) = shared {
+                            let old = &mut self.bearers[idx];
+                            add_lease(&old.token, &mut old.aliases, &token);
+                            log(format!(
+                                "IMS bearer sharing live call on verbose internal 236 (mux={} handle={:#x} req_id={} leases={})",
+                                old.mux,
+                                old.handle,
+                                format_hex_compact(&token),
+                                1 + old.aliases.len()
+                            ));
+                            // Never stop any handle here: both the failed new
+                            // start (no session handle) and the owner stay up.
+                            return Ok((old.handle, old.mux, address, "shared", true));
+                        }
+                    }
                     refused.push(format!("IPv{family} ({mode}): {e}, {why}"));
                     continue;
                 }
@@ -1181,6 +1300,7 @@ impl<'a> Ims<'a> {
                         wds,
                         handle,
                         token,
+                        aliases: Vec::new(),
                         mux,
                         family,
                         address,
@@ -1527,5 +1647,113 @@ mod tests {
         assert!(!still_active_address(address, Ipv4Addr::new(10, 0, 0, 6).into()));
         let zero: IpAddr = Ipv4Addr::UNSPECIFIED.into();
         assert!(!still_active_address(zero, zero));
+    }
+
+    #[test]
+    fn shares_only_on_explicit_call_already_present() {
+        let present = Message::request(WDS_START_NETWORK)
+            .with(0x02, [1, 0, 0x0e, 0])
+            .with(0x11, [2, 0, 236, 0]);
+        assert!(call_already_present(&present));
+        assert!(!invalid_profile_id(&present));
+        assert_eq!(data::end_reason(&present).to_string(), "internal 236");
+
+        let invalid_profile = Message::request(WDS_START_NETWORK)
+            .with(0x02, [1, 0, 0x0e, 0])
+            .with(0x11, [2, 0, 235, 0]);
+        assert!(!call_already_present(&invalid_profile));
+        assert!(invalid_profile_id(&invalid_profile));
+
+        let other_kind = Message::request(WDS_START_NETWORK)
+            .with(0x02, [1, 0, 0x0e, 0])
+            .with(0x11, [3, 0, 236, 0]);
+        assert!(!call_already_present(&other_kind));
+
+        let ipv6_disallowed = Message::request(WDS_START_NETWORK)
+            .with(0x02, [1, 0, 0x0e, 0])
+            .with(0x11, [2, 0, 210, 0]);
+        assert!(!call_already_present(&ipv6_disallowed));
+
+        let successful = Message::request(WDS_START_NETWORK)
+            .with(0x02, [0, 0, 0, 0])
+            .with(0x11, [2, 0, 236, 0]);
+        assert!(!call_already_present(&successful));
+        assert!(!call_already_present(&Message::request(WDS_START_NETWORK)));
+        assert!(!call_already_present(
+            &Message::request(WDS_START_NETWORK)
+                .with(0x02, [1, 0, 0x0e, 0])
+                .with(0x11, [2, 0])
+        ));
+    }
+
+    #[test]
+    fn shared_leases_are_idempotent_and_deactivate_counts_references() {
+        let a = vec![0x65u8, 0, 0, 0];
+        let b = vec![0x64u8, 0, 0, 0];
+        let c = vec![0x63u8, 0, 0, 0];
+        let unknown = vec![0x99u8, 0, 0, 0];
+        let mut primary = a.clone();
+        let mut aliases: Vec<Vec<u8>> = Vec::new();
+
+        // Adding distinct aliases increases leases; duplicates never do.
+        assert!(add_lease(&primary, &mut aliases, &b));
+        assert_eq!(1 + aliases.len(), 2);
+        assert!(!add_lease(&primary, &mut aliases, &b));
+        assert!(!add_lease(&primary, &mut aliases, &a));
+        assert_eq!(1 + aliases.len(), 2);
+
+        // Deactivating an unknown token releases nothing.
+        assert_eq!(release_lease(&mut primary, &mut aliases, &unknown), None);
+        assert_eq!(all_leases(&primary, &aliases), vec![a.clone(), b.clone()]);
+
+        // Deactivating one alias leaves the physical bearer leased (> 0).
+        assert_eq!(release_lease(&mut primary, &mut aliases, &b), Some(1));
+        assert_eq!(1 + aliases.len(), 1);
+        assert_eq!(all_leases(&primary, &aliases), vec![a.clone()]);
+
+        // Deactivating the primary token promotes an alias and keeps the
+        // physical bearer alive; only the final release reaches count 0.
+        assert!(add_lease(&primary, &mut aliases, &b));
+        assert!(add_lease(&primary, &mut aliases, &c));
+        assert_eq!(1 + aliases.len(), 3);
+        assert_eq!(release_lease(&mut primary, &mut aliases, &a), Some(2));
+        assert_eq!(primary, b);
+        assert_eq!(all_leases(&primary, &aliases), vec![b.clone(), c.clone()]);
+        assert_eq!(release_lease(&mut primary, &mut aliases, &b), Some(1));
+        assert_eq!(primary, c);
+        assert_eq!(release_lease(&mut primary, &mut aliases, &c), Some(0));
+        assert!(aliases.is_empty());
+    }
+
+    #[test]
+    fn physical_disconnect_broadcasts_to_all_and_only_its_leases() {
+        let a = vec![0x65u8, 0, 0, 0];
+        let b = vec![0x64u8, 0, 0, 0];
+        let other = vec![0x66u8, 0, 0, 0];
+        // Simulated Vec<Bearer> physical sessions: (primary, aliases, mux).
+        let mut sessions = vec![
+            (a.clone(), vec![b.clone()], 3u8),
+            (other.clone(), Vec::new(), 5u8),
+        ];
+        {
+            let first = &mut sessions[0];
+            assert!(!add_lease(&first.0, &mut first.1, &b));
+        }
+
+        // The WDS indication router uses the session's current primary token.
+        let router_token = sessions[0].0.clone();
+        let idx = sessions
+            .iter()
+            .position(|(p, al, _)| p == &router_token || al.contains(&router_token))
+            .unwrap();
+        let (primary, aliases, mux) = sessions.remove(idx);
+        assert_eq!(mux, 3);
+        let notified = all_leases(&primary, &aliases);
+        assert_eq!(notified, vec![a, b]);
+        // No duplicates in the down-indication fan-out, and other physical
+        // sessions are untouched.
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].0, other);
+        assert!(all_leases(&sessions[0].0, &sessions[0].1).contains(&sessions[0].0));
     }
 }
