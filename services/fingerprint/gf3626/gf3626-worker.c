@@ -1268,35 +1268,42 @@ static int do_enroll(struct gf_ctx *g)
 
 		uint32_t sample_code = 3;
 		uint32_t rem = last_rem;
+		uint32_t emit_total = total;
 
 		if (img_status == 0) {
 			gid = gf_get32(g->irq_buf + GF_IRQ_GID_OFF);
 			fid = gf_get32(g->irq_buf + GF_IRQ_FID_OFF);
 			rem = gf_get16(g->irq_buf + GF_IRQ_SAMPLES_REM_OFF);
+			if (rem > 100u)
+				rem = 100u;
 			if (total == 0)
+				total = (rem > 25u) ? 100u : (rem + 1u);
+			if (rem >= total)
 				total = rem + 1u;
-			if (total > 100u)
-				total = 100u;
+			if (total > 101u)
+				total = 101u;
 			last_rem = rem;
+			emit_total = total;
 			sample_code = 0;
+			fprintf(stderr, "gf3626-worker: enroll sample rem=%u total=%u\n", rem, total);
 		} else if (gf_is_retryable_status((uint32_t)img_status)) {
-			if (total == 0) {
-				total = 15u;
-				rem = 15u;
-			}
+			if (total == 0)
+				rem = 100u, emit_total = 0u;
+			else
+				rem = last_rem, emit_total = total;
 			sample_code = 3;
 		} else {
 			fprintf(stderr, "gf3626-worker: enroll irq status=%d\n", img_status);
-			if (total == 0) {
-				total = 15u;
-				rem = 15u;
-			}
+			if (total == 0)
+				rem = 100u, emit_total = 0u;
+			else
+				rem = last_rem, emit_total = total;
 			sample_code = 3;
 		}
 
 		stage = "sample";
 		if (fprintf(g->records, "UFW1 sample %u %u 0 %u\n",
-			    sample_code, rem, total) < 0 ||
+			    sample_code, rem, emit_total) < 0 ||
 		    fflush(g->records)) {
 			rc = -EPIPE;
 			goto abort_enroll;
