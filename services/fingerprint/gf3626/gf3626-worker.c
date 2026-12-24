@@ -465,9 +465,10 @@ static int gf_invoke(struct gf_ctx *g, uint32_t cmd_id, void *payload, uint32_t 
 	qcomtee_result_t svc = UINT32_MAX;
 	int ret = qcomtee_object_invoke(g->app, 0, p, 10, &svc);
 	if (ret || svc) {
-		fprintf(stderr, "gf3626-worker: invoke cmd=0x%x transport=%d service=%d out=%u,%u,%u\n",
+		fprintf(stderr, "gf3626-worker: invoke cmd=0x%x transport=%d service=%d out=%u,%u,%u req_out=0x%x,0x%x rsp_sz=%zu\n",
 			cmd_id, ret, (int32_t)svc, response_out[0], response_out[1],
-			response_out[7]);
+			response_out[7], request_out[0], request_out[1],
+			p[5].ubuf.size);
 		g->broken = true;
 		return -EIO;
 	}
@@ -477,23 +478,26 @@ static int gf_invoke(struct gf_ctx *g, uint32_t cmd_id, void *payload, uint32_t 
 		uint32_t pkt_status = gf_decode_status(sb, total);
 		status = (int32_t)(response_out[7] ? response_out[7] : pkt_status);
 		if (response_out[1] && !response_out[7]) {
-			fprintf(stderr, "gf3626-worker: invoke cmd=0x%x profile2 out=%u,%u,%u\n",
-				cmd_id, response_out[0], response_out[1], response_out[7]);
+			fprintf(stderr, "gf3626-worker: invoke cmd=0x%x profile2 out=%u,%u,%u req_out=0x%x,0x%x rsp_sz=%zu\n",
+				cmd_id, response_out[0], response_out[1], response_out[7],
+				request_out[0], request_out[1], p[5].ubuf.size);
 			return -EIO;
 		}
 		if (payload && plen)
 			memcpy(payload, sb + GF_CA_HDR_SIZE, plen);
 	} else {
-		uint32_t ta_status = response[0], tee_errno = response[1];
-		/* Some QSEEComCompatApp builds put the result in the out buffers. */
-		if (!ta_status && !tee_errno && (response_out[0] || response_out[1])) {
-			ta_status = response_out[0];
-			tee_errno = response_out[1];
+		/* p[5] (response_out) is the response buffer written by
+		 * QSEEComCompatApp; only fall back to p[1] if p[5] is empty. */
+		uint32_t ta_status = response_out[0], tee_errno = response_out[1];
+		if (!ta_status && !tee_errno && (response[0] || response[1])) {
+			ta_status = response[0];
+			tee_errno = response[1];
 		}
 		if (tee_errno) {
-			fprintf(stderr, "gf3626-worker: invoke cmd=0x%x ta_status=%d errno=%d out=%u,%u,%u\n",
+			fprintf(stderr, "gf3626-worker: invoke cmd=0x%x ta_status=%d errno=%d out=%u,%u,%u req_out=0x%x,0x%x rsp_sz=%zu\n",
 				cmd_id, (int32_t)ta_status, (int32_t)tee_errno,
-				response_out[0], response_out[1], response_out[7]);
+				response_out[0], response_out[1], response_out[7],
+				request_out[0], request_out[1], p[5].ubuf.size);
 			return -EIO;
 		}
 		status = (int32_t)ta_status;
@@ -501,9 +505,10 @@ static int gf_invoke(struct gf_ctx *g, uint32_t cmd_id, void *payload, uint32_t 
 			memcpy(payload, sb, plen);
 	}
 	if (status != 0)
-		fprintf(stderr, "gf3626-worker: cmd=0x%x status=%d resp=%u,%u,%u,%u out=%u,%u,%u\n",
+		fprintf(stderr, "gf3626-worker: cmd=0x%x status=%d resp=%u,%u,%u,%u out=%u,%u,%u req_out=0x%x,0x%x rsp_sz=%zu\n",
 			cmd_id, status, response[0], response[1], response[6], response[7],
-			response_out[0], response_out[1], response_out[7]);
+			response_out[0], response_out[1], response_out[7],
+			request_out[0], request_out[1], p[5].ubuf.size);
 	return status;
 }
 
