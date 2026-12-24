@@ -84,6 +84,20 @@ impl std::fmt::Display for Uid {
     }
 }
 
+impl std::str::FromStr for Uid {
+    type Err = String;
+
+    /// Inverse of the Display format: 16 hex digits of high then 16 of low.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.len() != 32 || !s.is_ascii() {
+            return Err(format!("SUID must be 32 hex digits: {s}"));
+        }
+        let high = u64::from_str_radix(&s[..16], 16).map_err(|e| format!("SUID high: {e}"))?;
+        let low = u64::from_str_radix(&s[16..], 16).map_err(|e| format!("SUID low: {e}"))?;
+        Ok(Uid { low, high })
+    }
+}
+
 /// One event from one sensor.
 #[derive(Clone, Debug)]
 pub struct Event {
@@ -347,6 +361,33 @@ impl Core {
         .await
     }
 
+    /// Like `request_suids`, but asks for every instance (`default_only=false`)
+    /// rather than only the default one.
+    pub async fn request_suids_all(
+        &self,
+        data_type: &str,
+        updates: bool,
+    ) -> Result<(), qmi::Error> {
+        let request = Writer::new()
+            .bytes(1, data_type.as_bytes())
+            .bool(2, updates)
+            .bool(3, false)
+            .finish();
+        self.send(Uid::LOOKUP, msg::REQUEST_SUID, &request, false)
+            .await
+    }
+
+    /// Every sensor serving `data_type`, not only the default one.
+    pub async fn suids_all(&self, data_type: &str) -> Result<Vec<Uid>, qmi::Error> {
+        self.request_suids_all(data_type, false).await?;
+        self.wait(|e| {
+            suid_answer(e)
+                .filter(|(t, _)| *t == data_type)
+                .map(|(_, uids)| uids)
+        })
+        .await
+    }
+
     pub async fn attributes(&self, uid: Uid) -> Result<Attributes, qmi::Error> {
         self.request_attributes(uid).await?;
         self.wait(|e| {
@@ -468,5 +509,19 @@ mod tests {
         assert_eq!(attrs.str(attr::NAME), Some("lsm6dso"));
         assert!(attrs.on_change());
         assert_eq!(attrs.rates(), [50.0, 100.0]);
+    }
+
+    #[test]
+    fn uid_from_str_inverts_display() {
+        let uid = Uid {
+            low: 0x0123_4567_89ab_cdef,
+            high: 0xfedc_ba98_7654_3210,
+        };
+        let text = uid.to_string();
+        assert_eq!(text.len(), 32);
+        assert_eq!(text.parse::<Uid>().unwrap(), uid);
+        assert!("abcd".parse::<Uid>().is_err());
+        assert!("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz".parse::<Uid>().is_err());
+        assert!("éééééééééééééééé".parse::<Uid>().is_err());
     }
 }

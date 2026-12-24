@@ -25,8 +25,10 @@ const USAGE: &str = "usage: steinerctl status
                                          pressure, steps, pickup, double-twist,
                                          significant-motion
        steinerctl list [DATA_TYPE]...    sensors the core offers
+       steinerctl list-all [DATA_TYPE]... all instances (default_only=false)
        steinerctl raw DATA_TYPE [HZ]     10 s of events, from the core
                                          (HZ only for continuous sensors)
+       steinerctl raw-uid SUID [HZ]      10 s of events from one 32-hex SUID
 On the Pixel 6, list and raw speak to USF on the AoC, whose device only one
 client opens at a time: stop steinerd first. There a DATA_TYPE is a sensor
 id from list, a type (accel, gyro, mag, proximity, ambient_light, pressure,
@@ -61,10 +63,14 @@ fn main() {
             ["list", ref types @ ..] if on_usf() => usf_list(types).await,
             ["list"] => list(TYPES).await,
             ["list", ref types @ ..] => list(types).await,
+            ["list-all"] => list_all(TYPES).await,
+            ["list-all", ref types @ ..] => list_all(types).await,
             ["raw", data_type] if on_usf() => usf_raw(data_type, None).await,
             ["raw", data_type, hz] if on_usf() => usf_raw(data_type, Some(hz.parse()?)).await,
             ["raw", data_type] => raw(data_type, None).await,
             ["raw", data_type, hz] => raw(data_type, Some(hz.parse()?)).await,
+            ["raw-uid", suid] => raw_uid(suid, None).await,
+            ["raw-uid", suid, hz] => raw_uid(suid, Some(hz.parse()?)).await,
             _ => {
                 eprintln!("{USAGE}");
                 std::process::exit(2);
@@ -220,6 +226,94 @@ async fn raw(data_type: &str, hz: Option<f32>) -> Result<(), Box<dyn Error>> {
         .await;
         let Some(events) = events else { break };
         for e in events? {
+            let fields: Vec<String> = Reader::new(&e.payload)
+                .map(|(f, v)| match v {
+                    Value::Varint(n) => format!("{f}={n}"),
+                    Value::Fixed32(_) => format!("{f}={:.3}", v.as_f32().unwrap_or_default()),
+                    Value::Fixed64(n) => format!("{f}=0x{n:x}"),
+                    Value::Bytes(_) => format!("{f}={:?}", v.floats()),
+                })
+                .collect();
+            println!("{} msg={} {}", e.timestamp, e.msg_id, fields.join(" "));
+        }
+    }
+    core.disable(uid).await?;
+    Ok(())
+}
+
+/// Lists every instance of each data type, not only the default one.
+async fn list_all(types: &[&str]) -> Result<(), Box<dyn Error>> {
+    let core = Core::connect(Duration::from_secs(3)).await?;
+    for data_type in types {
+        let uids = match core.suids_all(data_type).await {
+            Ok(uids) => uids,
+            Err(e) => {
+                println!("{data_type}: {e}");
+                continue;
+            }
+        };
+        if uids.is_empty() {
+            println!("{data_type}: none");
+        }
+        for uid in uids {
+            match core.attributes(uid).await {
+                Ok(a) => println!(
+                    "{data_type}: {uid} {} {} stream_type={} ({}) rates={:?}",
+                    a.str(attr::VENDOR).unwrap_or("?"),
+                    a.str(attr::NAME).unwrap_or("?"),
+                    a.int(attr::STREAM_TYPE).unwrap_or(0),
+                    if a.on_change() {
+                        "on-change"
+                    } else {
+                        "continuous"
+                    },
+                    a.rates(),
+                ),
+                Err(e) => println!("{data_type}: {uid} attributes: {e}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Streams one sensor chosen by its SUID and prints each event's fields.
+async fn raw_uid(suid: &str, hz: Option<f32>) -> Result<(), Box<dyn Error>> {
+    let uid = suid.parse::<steinerd::ssc::Uid>()?;
+    if hz.is_some_and(|hz| !hz.is_finite() || hz <= 0.0) {
+        return Err("HZ must be above 0".into());
+    }
+    let core = Core::connect(Duration::from_secs(3)).await?;
+    let attrs = core.attributes(uid).await?;
+    eprintln!(
+        "{uid} {} {} rates={:?}",
+        attrs.str(attr::VENDOR).unwrap_or("?"),
+        attrs.str(attr::NAME).unwrap_or("?"),
+        attrs.rates(),
+    );
+    // A rate sent to an on-change sensor is a fatal error on the ADSP.
+    if hz.is_some() && attrs.on_change() {
+        return Err(format!("{uid} reports on change and takes no rate").into());
+    }
+    let rate = if attrs.on_change() {
+        None
+    } else {
+        Some(hz.unwrap_or_else(|| {
+            attrs.rates().into_iter().reduce(f32::min).unwrap_or(1.0)
+        }))
+    };
+    core.enable(uid, rate).await?;
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        let events = future::or(async { Some(core.events().await) }, async {
+            Timer::at(until).await;
+            None
+        })
+        .await;
+        let Some(events) = events else { break };
+        for e in events? {
+            if e.uid != uid {
+                continue;
+            }
             let fields: Vec<String> = Reader::new(&e.payload)
                 .map(|(f, v)| match v {
                     Value::Varint(n) => format!("{f}={n}"),
