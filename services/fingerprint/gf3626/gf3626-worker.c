@@ -52,6 +52,7 @@ static volatile sig_atomic_t worker_stopping;
 
 #ifdef GF3626_QTEE
 #include "gf3626-ta.h"
+#include "gf3626-storage.h"
 #endif
 
 #define GF_TEE_DEVICE		"/dev/tee0"
@@ -103,6 +104,7 @@ struct gf_ctx {
 	int32_t shm_id;
 	#ifdef GF3626_QTEE
 	struct qcomtee_object *root, *env, *loader, *app_mem, *sbuf, *app;
+	struct gf_storage storage;
 	uint32_t sequence;
 	int profile;
 	#endif
@@ -345,6 +347,17 @@ static int gf_open_session(struct gf_ctx *g)
 	}
 	g->env = reg[1].object;
 
+	/* Start private FS/GPFS listeners before gfbixi is loaded so QTEE file
+	 * requests during load/save are served. When the private templates
+	 * directory cannot be created/opened, gf_storage_start logs and leaves
+	 * listeners disabled without blocking a read-only probe. */
+	if (gf_storage_start(&g->storage, g->root, g->env)) {
+		fprintf(stderr, "gf3626-worker: storage listeners failed\n");
+		free(ta);
+		gf_close_session(g);
+		return -EIO;
+	}
+
 	uint32_t sid = GF_APP_LOADER_SID;
 	struct qcomtee_param op[] = { gf_qin(&sid, sizeof(sid)), gf_qnew() };
 	res = UINT32_MAX;
@@ -393,6 +406,9 @@ static void gf_close_session(struct gf_ctx *g)
 		qcomtee_object_refs_dec(g->app);
 		g->app = NULL;
 	}
+	/* Unregister host file listeners only after unloading gfbixi, while
+	 * g->root and g->env are still alive. */
+	gf_storage_stop(&g->storage);
 	if (g->sbuf) {
 		if (g->shm_buf) {
 			explicit_bzero(g->shm_buf, g->shm_size);
