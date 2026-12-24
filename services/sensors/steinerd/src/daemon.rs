@@ -3,7 +3,7 @@
 //! Snapdragon Sensor Core on a Qualcomm phone, or USF on the Pixel 6's AoC
 //! where the boot image's tail describes its registry.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
@@ -45,6 +45,9 @@ enum Source {
     /// Raw ambient light channels (Clear first), used when the processed
     /// ambient_light sensor reports zeros on Xiaomi TCS3720.
     AmbientLightRaw,
+    /// The rear TCS3720 (found dynamically by name; data_type is empty so
+    /// follow() never looks it up as a regular data type).
+    BackLightStrm,
     Proximity,
     // USF only, for now.
     Pressure,
@@ -55,7 +58,7 @@ enum Source {
 }
 
 impl Source {
-    const ALL: [Source; 15] = [
+    const ALL: [Source; 16] = [
         Source::Accel,
         Source::Gyro,
         Source::GyroCal,
@@ -65,6 +68,7 @@ impl Source {
         Source::Light,
         Source::WiseRgb,
         Source::AmbientLightRaw,
+        Source::BackLightStrm,
         Source::Proximity,
         Source::Pressure,
         Source::StepCounter,
@@ -96,6 +100,7 @@ impl Source {
             Source::Light => "ambient_light",
             Source::WiseRgb => "wise_rgb",
             Source::AmbientLightRaw => "ambient_light_raw",
+            Source::BackLightStrm => "",
             Source::Proximity => "proximity",
             Source::Pressure => "pressure",
             Source::StepCounter => "step_count",
@@ -114,7 +119,7 @@ impl Source {
             Source::GyroCal | Source::Mag | Source::MagCal => return None,
             Source::RotationVector => usf::kind::ROTATION_VECTOR,
             Source::Light => usf::kind::LIGHT,
-            Source::WiseRgb | Source::AmbientLightRaw => return None,
+            Source::WiseRgb | Source::AmbientLightRaw | Source::BackLightStrm => return None,
             Source::Proximity => usf::kind::PROXIMITY,
             Source::Pressure => usf::kind::PRESSURE,
             Source::StepCounter => usf::kind::STEP_COUNTER,
@@ -156,7 +161,12 @@ fn sources(kind: Kind) -> &'static [Source] {
         Kind::Orientation | Kind::Accel => &[Source::Accel],
         Kind::Gyro => &[Source::Gyro, Source::GyroCal],
         Kind::Compass => &[Source::RotationVector],
-        Kind::Light => &[Source::Light, Source::WiseRgb, Source::AmbientLightRaw],
+        Kind::Light => &[
+            Source::Light,
+            Source::WiseRgb,
+            Source::AmbientLightRaw,
+            Source::BackLightStrm,
+        ],
         Kind::Proximity => &[Source::Proximity],
         Kind::Pressure => &[Source::Pressure],
         Kind::Steps => &[Source::StepCounter],
@@ -319,6 +329,11 @@ struct State {
     fired: Vec<Signal>,
     /// Smoothing and debounce for the raw TCS3720 light channel.
     raw_light: RawLightFilter,
+    /// Candidate UIDs still to probe for the rear light sensor.
+    back_light_scan: VecDeque<Uid>,
+    /// The single candidate with an attributes request in flight.
+    back_light_scanning: Option<Uid>,
+    back_light_requested: bool,
 }
 
 /// How long one wait for the sensor hub lasts before it is logged again.
@@ -644,7 +659,10 @@ impl Daemon {
 
     /// Runs on one core until it goes away (an error) or steinerd stops.
     async fn follow(&mut self, core: &Core, state: &mut State) -> Result<(), String> {
-        for source in Source::ALL.into_iter().filter(|s| s.ssc()) {
+        for source in Source::ALL
+            .into_iter()
+            .filter(|s| s.ssc() && !s.data_type().is_empty())
+        {
             core.request_suids(source.data_type(), true)
                 .await
                 .map_err(|e| format!("looking up {}: {e}", source.data_type()))?;
@@ -746,6 +764,10 @@ impl State {
     /// The hub went away, and its sensors with it.
     fn lost(&mut self) {
         self.sensors.clear();
+        self.back_light_scan.clear();
+        self.back_light_scanning = None;
+        self.back_light_requested = false;
+        self.raw_light.reset();
         self.step_count = None;
         self.fusion = None;
         self.fusion_at = None;
@@ -784,7 +806,6 @@ impl State {
 
     /// Starts the claimed sensors that are ready and stops the rest.
     async fn sync(&mut self, hub: Hubs<'_>) {
-        let prefer_raw = self.prefer_raw_light();
         for source in Source::ALL {
             let claimed = Kind::ALL.into_iter().any(|kind| {
                 self.sources(kind).contains(&source)
@@ -798,18 +819,12 @@ impl State {
                     .sensors
                     .get(&Source::Light)
                     .is_some_and(|s| s.looked_up && !s.available);
+            let blocked = self.light_blocked(source);
             let sensor = self.sensors.entry(source).or_default();
             if !sensor.known() {
                 continue;
             }
-            // Xiaomi's TCS3720 ambient_light reports zeros; fall back to its
-            // raw Clear channel there, and leave it off elsewhere.
-            let raw_blocked = if prefer_raw {
-                source == Source::Light
-            } else {
-                source == Source::AmbientLightRaw
-            };
-            let want = !self.suspended && claimed && !stand_in && !raw_blocked && sensor.ready();
+            let want = !self.suspended && claimed && !stand_in && !blocked && sensor.ready();
             if want == sensor.on {
                 continue;
             }
@@ -849,7 +864,7 @@ impl State {
             // the last one's reading.
             match source {
                 Source::Proximity if !sensor.on => self.props.near = false,
-                Source::AmbientLightRaw if !sensor.on => {
+                Source::BackLightStrm | Source::AmbientLightRaw if !sensor.on => {
                     self.props.light = -1.0;
                     self.raw_light.reset();
                 }
@@ -972,6 +987,24 @@ impl State {
 
     async fn event(&mut self, core: &Core, e: &Event) {
         if let Some((data_type, uids)) = ssc::suid_answer(e) {
+            if data_type.is_empty() {
+                if self.back_light_requested
+                    && !self.sensors.get(&Source::BackLightStrm).is_some_and(|s| s.uid.is_some())
+                {
+                    for uid in uids {
+                        if !self.sensors.values().any(|s| s.uid == Some(uid))
+                            && self.back_light_scanning != Some(uid)
+                            && !self.back_light_scan.contains(&uid)
+                        {
+                            self.back_light_scan.push_back(uid);
+                        }
+                    }
+                    if self.back_light_scanning.is_none() {
+                        self.scan_next_back_light(core).await;
+                    }
+                }
+                return;
+            }
             let Some(source) = Source::ALL
                 .into_iter()
                 .find(|s| s.ssc() && s.data_type() == data_type)
@@ -993,6 +1026,32 @@ impl State {
                 && let Err(e) = core.request_attributes(uid).await
             {
                 eprintln!("steinerd: {data_type} attributes: {e}");
+            }
+            return;
+        }
+        if e.msg_id == msg::ATTRIBUTES && self.back_light_scanning == Some(e.uid) {
+            self.back_light_scanning = None;
+            let attrs = Attributes::decode(&e.payload);
+            if is_back_light_strm(&attrs) {
+                eprintln!(
+                    "steinerd: back light: {} {}",
+                    attrs.str(attr::VENDOR).unwrap_or("?"),
+                    attrs.str(attr::NAME).unwrap_or("?"),
+                );
+                self.sensors.insert(
+                    Source::BackLightStrm,
+                    Sensor {
+                        uid: Some(e.uid),
+                        available: attrs.bool(attr::AVAILABLE) != Some(false),
+                        looked_up: true,
+                        attrs: Some(attrs),
+                        ..Sensor::default()
+                    },
+                );
+                self.back_light_scan.clear();
+                self.refresh_has();
+            } else {
+                self.scan_next_back_light(core).await;
             }
             return;
         }
@@ -1018,8 +1077,17 @@ impl State {
                     attrs.str(attr::NAME).unwrap_or("?"),
                 );
                 sensor.available = attrs.bool(attr::AVAILABLE) != Some(false);
+                let probe_back = source == Source::Light
+                    && !self.back_light_requested
+                    && is_xiaomi_tcs3720(&attrs);
                 sensor.attrs = Some(attrs);
                 self.refresh_has();
+                if probe_back {
+                    self.back_light_requested = true;
+                    if let Err(e) = core.request_suids_all("", false).await {
+                        eprintln!("steinerd: looking up all light sensors: {e}");
+                    }
+                }
                 return;
             }
             (Source::Accel, msg::MEASUREMENT) => match floats()[..] {
@@ -1072,6 +1140,15 @@ impl State {
             },
             (Source::AmbientLightRaw, msg::MEASUREMENT) => {
                 let Some(clear) = floats().first().copied() else {
+                    return;
+                };
+                let Some(lux) = self.raw_light.feed(clear, ssc_ns(e.timestamp)) else {
+                    return;
+                };
+                Reading::Lux(lux)
+            }
+            (Source::BackLightStrm, msg::MEASUREMENT) => {
+                let Some(clear) = floats().get(4).copied() else {
                     return;
                 };
                 let Some(lux) = self.raw_light.feed(clear, ssc_ns(e.timestamp)) else {
@@ -1211,7 +1288,8 @@ impl State {
             available(sources(kind)[0])
                 || (kind == Kind::Light
                     && (available(Source::WiseRgb)
-                        || available(Source::AmbientLightRaw)))
+                        || available(Source::AmbientLightRaw)
+                        || available(Source::BackLightStrm)))
         };
         self.props.has_orientation = has(Kind::Orientation);
         self.props.has_light = has(Kind::Light);
@@ -1252,6 +1330,56 @@ impl State {
         let vendor = attr_str(attr::VENDOR).to_ascii_lowercase();
         vendor.contains("xiaomi") && attr_str(attr::NAME).contains("TCS3720")
     }
+
+    fn has_back_light(&self) -> bool {
+        self.sensors
+            .get(&Source::BackLightStrm)
+            .is_some_and(|s| s.available)
+    }
+
+    /// Back light wins over Xiaomi's raw sensor; raw stands in for Xiaomi's
+    /// broken ambient_light; otherwise only Light runs.
+    fn light_blocked(&self, source: Source) -> bool {
+        match source {
+            Source::BackLightStrm => !self.has_back_light(),
+            Source::Light | Source::AmbientLightRaw if self.has_back_light() => true,
+            Source::Light => self.prefer_raw_light(),
+            Source::AmbientLightRaw => !self.prefer_raw_light(),
+            _ => false,
+        }
+    }
+
+    /// Requests attributes for one queued candidate, keeping at most one in flight.
+    async fn scan_next_back_light(&mut self, core: &Core) {
+        self.back_light_scanning = self.back_light_scan.pop_front();
+        if let Some(uid) = self.back_light_scanning
+            && let Err(e) = core.request_attributes(uid).await
+        {
+            eprintln!("steinerd: back light candidate attributes: {e}");
+            self.back_light_scanning = None;
+        }
+    }
+}
+
+fn is_xiaomi_tcs3720(attrs: &Attributes) -> bool {
+    attrs
+        .str(attr::VENDOR)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("xiaomi")
+        && attrs.str(attr::NAME).unwrap_or("").contains("TCS3720")
+}
+
+fn is_back_light_strm(attrs: &Attributes) -> bool {
+    attrs
+        .str(attr::VENDOR)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("xiaomi")
+        && attrs
+            .str(attr::NAME)
+            .unwrap_or("")
+            .contains("Back Ambient Light Strm")
 }
 
 /// Smooths the TCS3720 raw Clear channel and publishes only on a noticeable
@@ -1463,5 +1591,81 @@ mod tests {
         state.sensors.get_mut(&Source::Light).unwrap().attrs =
             Some(light_attrs("xiaomi", "TCS3701"));
         assert!(!state.prefer_raw_light());
+    }
+
+    #[test]
+    fn back_light_priority_scan_reset_and_index_four() {
+        use super::{Attributes, Kind, Sensor, Source, State, Uid};
+        use crate::ssc::{AttrValue, attr};
+
+        let attrs = |vendor: &str, name: &str| {
+            Attributes(vec![
+                (attr::VENDOR, vec![AttrValue::Str(vendor.to_owned())]),
+                (attr::NAME, vec![AttrValue::Str(name.to_owned())]),
+            ])
+        };
+        let mut state = State::default();
+        state.claims.entry(Kind::Light).or_default().insert("who".into());
+        state.sensors.insert(
+            Source::Light,
+            Sensor {
+                uid: Some(Uid { low: 1, high: 0 }),
+                looked_up: true,
+                available: true,
+                attrs: Some(attrs("xiaomi", "TCS3720ALSPRX")),
+                ..Sensor::default()
+            },
+        );
+        state.sensors.insert(
+            Source::AmbientLightRaw,
+            Sensor {
+                uid: Some(Uid { low: 2, high: 0 }),
+                available: true,
+                ..Sensor::default()
+            },
+        );
+        // Raw fallback first.
+        assert!(state.light_blocked(Source::Light));
+        assert!(!state.light_blocked(Source::AmbientLightRaw));
+        // Back light available: only BackLightStrm unblocked.
+        state.sensors.insert(
+            Source::BackLightStrm,
+            Sensor {
+                uid: Some(Uid { low: 3, high: 0 }),
+                available: true,
+                ..Sensor::default()
+            },
+        );
+        assert!(!state.light_blocked(Source::BackLightStrm));
+        assert!(state.light_blocked(Source::Light));
+        assert!(state.light_blocked(Source::AmbientLightRaw));
+        // Unavailable back light falls back to raw again.
+        state.sensors.get_mut(&Source::BackLightStrm).unwrap().available = false;
+        assert!(state.light_blocked(Source::BackLightStrm));
+        assert!(!state.light_blocked(Source::AmbientLightRaw));
+
+        // Index 4 (Clear) feeds the shared smoother; index 0 is another channel.
+        let mut sample = vec![9999.0f32; 16];
+        sample[4] = 800.0;
+        let lux = sample
+            .get(4)
+            .copied()
+            .and_then(|c| state.raw_light.feed(c, 0));
+        assert_eq!(lux, Some(200.0));
+        sample[4] = -1.0;
+        assert_eq!(
+            sample.get(4).copied().and_then(|c| state.raw_light.feed(c, 1)),
+            None
+        );
+
+        // lost() clears the scan state and discovered sensors.
+        state.back_light_scan.push_back(Uid { low: 9, high: 0 });
+        state.back_light_scanning = Some(Uid { low: 9, high: 0 });
+        state.back_light_requested = true;
+        state.lost();
+        assert!(state.back_light_scan.is_empty());
+        assert_eq!(state.back_light_scanning, None);
+        assert!(!state.back_light_requested);
+        assert!(state.sensors.is_empty());
     }
 }
