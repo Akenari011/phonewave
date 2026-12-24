@@ -66,7 +66,16 @@ static volatile sig_atomic_t worker_stopping;
 #define GF_HAL_SO_ENV		"GF3626_HAL_SO"
 #define GF_RUNTIME		"/run/phonewave-fingerprint"
 #define GF_SOCKET		GF_RUNTIME "/worker.sock"
+#ifdef GF3626_QTEE
+/* gfbixi's tz_app_cmd_handler reads request[0] with a 32-bit ldr w21, so the
+ * shared buffer physical address injected by QSEEComCompatApp must fit in
+ * 32 bits. qcomtee's shm.c routes allocations larger than
+ * (PAGE_SIZE << MAX_PAGE_ORDER) (4 MiB) through dma_alloc_from_contiguous(),
+ * which lands in the default CMA area below 4 GiB (high 32 bits == 0). */
+#define GF_SHM_SIZE		0x401000u
+#else
 #define GF_SHM_SIZE		0x80000u
+#endif
 
 #ifdef GF3626_QTEE
 #define GF_TA_NAME		"gfbixi"
