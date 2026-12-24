@@ -183,6 +183,13 @@
  * gf_hal_open writes 4 first, then retries 3, 2, 1 after reset_chip on failure
  * (0x1cb9c, 0x1cbe8, 0x1cc60, 0x1ccd8). */
 #define GF_DETECT_MODE_OFF		0x208u
+
+/* Stock DLWeightLightGF3626_4_0_0_2MisTouch is 0x48c88 (0x12322 * 4) bytes;
+ * gf_MisGetCRCNew sums all 0x12322 words when verifying the palm model. */
+#undef GF_MODEL_MISTOUCH_WORDS
+#define GF_MODEL_MISTOUCH_WORDS		0x12322u
+#undef GF_MODEL_MISTOUCH_BYTES
+#define GF_MODEL_MISTOUCH_BYTES		0x48c88u
 #endif /* GF3626_QTEE */
 
 static inline void gf_put32(uint8_t *p, uint32_t v)
