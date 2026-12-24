@@ -42,6 +42,9 @@ enum Source {
     /// ambient_light: its readings carry the illuminance among the colour
     /// channels.
     WiseRgb,
+    /// Raw ambient light channels (Clear first), used when the processed
+    /// ambient_light sensor reports zeros on Xiaomi TCS3720.
+    AmbientLightRaw,
     Proximity,
     // USF only, for now.
     Pressure,
@@ -52,7 +55,7 @@ enum Source {
 }
 
 impl Source {
-    const ALL: [Source; 14] = [
+    const ALL: [Source; 15] = [
         Source::Accel,
         Source::Gyro,
         Source::GyroCal,
@@ -61,6 +64,7 @@ impl Source {
         Source::RotationVector,
         Source::Light,
         Source::WiseRgb,
+        Source::AmbientLightRaw,
         Source::Proximity,
         Source::Pressure,
         Source::StepCounter,
@@ -91,6 +95,7 @@ impl Source {
             Source::RotationVector => "rotv",
             Source::Light => "ambient_light",
             Source::WiseRgb => "wise_rgb",
+            Source::AmbientLightRaw => "ambient_light_raw",
             Source::Proximity => "proximity",
             Source::Pressure => "pressure",
             Source::StepCounter => "step_count",
@@ -109,7 +114,7 @@ impl Source {
             Source::GyroCal | Source::Mag | Source::MagCal => return None,
             Source::RotationVector => usf::kind::ROTATION_VECTOR,
             Source::Light => usf::kind::LIGHT,
-            Source::WiseRgb => return None,
+            Source::WiseRgb | Source::AmbientLightRaw => return None,
             Source::Proximity => usf::kind::PROXIMITY,
             Source::Pressure => usf::kind::PRESSURE,
             Source::StepCounter => usf::kind::STEP_COUNTER,
@@ -151,7 +156,7 @@ fn sources(kind: Kind) -> &'static [Source] {
         Kind::Orientation | Kind::Accel => &[Source::Accel],
         Kind::Gyro => &[Source::Gyro, Source::GyroCal],
         Kind::Compass => &[Source::RotationVector],
-        Kind::Light => &[Source::Light, Source::WiseRgb],
+        Kind::Light => &[Source::Light, Source::WiseRgb, Source::AmbientLightRaw],
         Kind::Proximity => &[Source::Proximity],
         Kind::Pressure => &[Source::Pressure],
         Kind::Steps => &[Source::StepCounter],
@@ -777,6 +782,7 @@ impl State {
 
     /// Starts the claimed sensors that are ready and stops the rest.
     async fn sync(&mut self, hub: Hubs<'_>) {
+        let prefer_raw = self.prefer_raw_light();
         for source in Source::ALL {
             let claimed = Kind::ALL.into_iter().any(|kind| {
                 self.sources(kind).contains(&source)
@@ -794,7 +800,14 @@ impl State {
             if !sensor.known() {
                 continue;
             }
-            let want = !self.suspended && claimed && !stand_in && sensor.ready();
+            // Xiaomi's TCS3720 ambient_light reports zeros; fall back to its
+            // raw Clear channel there, and leave it off elsewhere.
+            let raw_blocked = if prefer_raw {
+                source == Source::Light
+            } else {
+                source == Source::AmbientLightRaw
+            };
+            let want = !self.suspended && claimed && !stand_in && !raw_blocked && sensor.ready();
             if want == sensor.on {
                 continue;
             }
@@ -834,7 +847,9 @@ impl State {
             // the last one's reading.
             match source {
                 Source::Proximity if !sensor.on => self.props.near = false,
-                Source::Light if !sensor.on => self.props.light = -1.0,
+                Source::Light | Source::WiseRgb | Source::AmbientLightRaw if !sensor.on => {
+                    self.props.light = -1.0
+                }
                 _ => {}
             }
         }
@@ -1051,6 +1066,12 @@ impl State {
                 Some(&lux) => Reading::Lux(lux),
                 None => return,
             },
+            (Source::AmbientLightRaw, msg::MEASUREMENT) => {
+                match floats().first().copied() {
+                    Some(clear) => Reading::Lux(raw_tcs3720_to_lux(clear)),
+                    None => return,
+                }
+            }
             (Source::Proximity, msg::PROXIMITY_EVENT) => {
                 match pb::field(&e.payload, 1).and_then(Value::as_u64) {
                     Some(near) => Reading::Near(near != 0),
@@ -1180,7 +1201,10 @@ impl State {
     fn refresh_has(&mut self) {
         let available = |source| self.sensors.get(&source).is_some_and(|s| s.available);
         let has = |kind| {
-            available(sources(kind)[0]) || (kind == Kind::Light && available(Source::WiseRgb))
+            available(sources(kind)[0])
+                || (kind == Kind::Light
+                    && (available(Source::WiseRgb)
+                        || available(Source::AmbientLightRaw)))
         };
         self.props.has_orientation = has(Kind::Orientation);
         self.props.has_light = has(Kind::Light);
@@ -1199,6 +1223,37 @@ impl State {
         self.props.has_pickup = has(Kind::Pickup);
         self.props.has_double_twist = has(Kind::DoubleTwist);
         self.props.has_significant_motion = has(Kind::SignificantMotion);
+    }
+
+    /// Whether the raw TCS3720 light sensor should stand in for ambient_light:
+    /// it is available and ambient_light is missing or Xiaomi's broken one.
+    fn prefer_raw_light(&self) -> bool {
+        if !self
+            .sensors
+            .get(&Source::AmbientLightRaw)
+            .is_some_and(|s| s.available)
+        {
+            return false;
+        }
+        let Some(light) = self.sensors.get(&Source::Light) else {
+            return false;
+        };
+        if light.looked_up && !light.available {
+            return true;
+        }
+        let attr_str = |id| light.attrs.as_ref().and_then(|a| a.str(id)).unwrap_or("");
+        let vendor = attr_str(attr::VENDOR).to_ascii_lowercase();
+        vendor.contains("xiaomi") && attr_str(attr::NAME).contains("TCS3720")
+    }
+}
+
+/// Converts the TCS3720 raw Clear channel into lux: covered or invalid
+/// values give 0, and indoor-to-sunlight counts scale by 0.25.
+fn raw_tcs3720_to_lux(clear: f32) -> f32 {
+    if !clear.is_finite() || clear <= 0.0 {
+        0.0
+    } else {
+        clear * 0.25
     }
 }
 
@@ -1272,5 +1327,73 @@ mod tests {
 
         assert!(state.command(Command::Resume).is_none());
         assert!(!state.suspended);
+    }
+
+    #[test]
+    fn raw_tcs3720_lux_conversion() {
+        use super::raw_tcs3720_to_lux;
+        assert_eq!(raw_tcs3720_to_lux(-1.0), 0.0);
+        assert_eq!(raw_tcs3720_to_lux(800.0), 200.0);
+        assert_eq!(raw_tcs3720_to_lux(140000.0), 35000.0);
+        assert_eq!(raw_tcs3720_to_lux(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn prefer_raw_light_only_for_xiaomi_tcs3720_or_missing_light() {
+        use super::{Attributes, Sensor, Source, State};
+        use crate::ssc::{AttrValue, attr};
+
+        let light_attrs = |vendor: &str, name: &str| {
+            Attributes(vec![
+                (attr::VENDOR, vec![AttrValue::Str(vendor.to_owned())]),
+                (attr::NAME, vec![AttrValue::Str(name.to_owned())]),
+            ])
+        };
+        let mut state = State::default();
+        state.sensors.insert(
+            Source::AmbientLightRaw,
+            Sensor {
+                available: false,
+                ..Sensor::default()
+            },
+        );
+        // Raw unavailable -> false.
+        assert!(!state.prefer_raw_light());
+        state
+            .sensors
+            .get_mut(&Source::AmbientLightRaw)
+            .unwrap()
+            .available = true;
+        // No ambient_light entry yet -> false.
+        assert!(!state.prefer_raw_light());
+        // Looked up and unavailable -> true.
+        state.sensors.insert(
+            Source::Light,
+            Sensor {
+                looked_up: true,
+                available: false,
+                ..Sensor::default()
+            },
+        );
+        assert!(state.prefer_raw_light());
+        // Xiaomi TCS3720 (vendor case-insensitive) -> true.
+        state.sensors.insert(
+            Source::Light,
+            Sensor {
+                looked_up: true,
+                available: true,
+                attrs: Some(light_attrs("Xiaomi", "TCS3720ALSPRX")),
+                ..Sensor::default()
+            },
+        );
+        assert!(state.prefer_raw_light());
+        // Other vendor with same name -> false.
+        state.sensors.get_mut(&Source::Light).unwrap().attrs =
+            Some(light_attrs("ams", "TCS3720"));
+        assert!(!state.prefer_raw_light());
+        // Xiaomi but different sensor -> false.
+        state.sensors.get_mut(&Source::Light).unwrap().attrs =
+            Some(light_attrs("xiaomi", "TCS3701"));
+        assert!(!state.prefer_raw_light());
     }
 }
