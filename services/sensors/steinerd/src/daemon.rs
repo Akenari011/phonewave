@@ -317,6 +317,8 @@ struct State {
     step_count: Option<u64>,
     /// Events not yet sent.
     fired: Vec<Signal>,
+    /// Smoothing and debounce for the raw TCS3720 light channel.
+    raw_light: RawLightFilter,
 }
 
 /// How long one wait for the sensor hub lasts before it is logged again.
@@ -847,9 +849,11 @@ impl State {
             // the last one's reading.
             match source {
                 Source::Proximity if !sensor.on => self.props.near = false,
-                Source::Light | Source::WiseRgb | Source::AmbientLightRaw if !sensor.on => {
-                    self.props.light = -1.0
+                Source::AmbientLightRaw if !sensor.on => {
+                    self.props.light = -1.0;
+                    self.raw_light.reset();
                 }
+                Source::Light | Source::WiseRgb if !sensor.on => self.props.light = -1.0,
                 _ => {}
             }
         }
@@ -1067,10 +1071,13 @@ impl State {
                 None => return,
             },
             (Source::AmbientLightRaw, msg::MEASUREMENT) => {
-                match floats().first().copied() {
-                    Some(clear) => Reading::Lux(raw_tcs3720_to_lux(clear)),
-                    None => return,
-                }
+                let Some(clear) = floats().first().copied() else {
+                    return;
+                };
+                let Some(lux) = self.raw_light.feed(clear, ssc_ns(e.timestamp)) else {
+                    return;
+                };
+                Reading::Lux(lux)
             }
             (Source::Proximity, msg::PROXIMITY_EVENT) => {
                 match pb::field(&e.payload, 1).and_then(Value::as_u64) {
@@ -1247,13 +1254,46 @@ impl State {
     }
 }
 
-/// Converts the TCS3720 raw Clear channel into lux: covered or invalid
-/// values give 0, and indoor-to-sunlight counts scale by 0.25.
-fn raw_tcs3720_to_lux(clear: f32) -> f32 {
-    if !clear.is_finite() || clear <= 0.0 {
-        0.0
-    } else {
-        clear * 0.25
+/// Smooths the TCS3720 raw Clear channel and publishes only on a noticeable
+/// change after a cooldown, so 5-10 Hz noise does not flicker the backlight.
+#[derive(Default)]
+struct RawLightFilter {
+    smoothed: Option<f32>,
+    published: f32,
+    published_at: u64,
+}
+
+impl RawLightFilter {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn feed(&mut self, clear: f32, ns: u64) -> Option<f32> {
+        if !clear.is_finite() || clear < 0.0 {
+            return None;
+        }
+        let lux = clear * 0.25;
+        let Some(prev) = self.smoothed else {
+            self.smoothed = Some(lux);
+            self.published = lux;
+            self.published_at = ns;
+            return Some(lux);
+        };
+        let smoothed = prev * 0.75 + lux * 0.25;
+        self.smoothed = Some(smoothed);
+        let delta = ((smoothed + 1.0).ln() - (self.published + 1.0).ln()).abs();
+        let cooldown = if smoothed >= self.published {
+            1_000_000_000
+        } else {
+            2_000_000_000
+        };
+        if delta >= 0.30 && ns.saturating_sub(self.published_at) >= cooldown {
+            self.published = smoothed;
+            self.published_at = ns;
+            Some(smoothed)
+        } else {
+            None
+        }
     }
 }
 
@@ -1330,12 +1370,40 @@ mod tests {
     }
 
     #[test]
-    fn raw_tcs3720_lux_conversion() {
-        use super::raw_tcs3720_to_lux;
-        assert_eq!(raw_tcs3720_to_lux(-1.0), 0.0);
-        assert_eq!(raw_tcs3720_to_lux(800.0), 200.0);
-        assert_eq!(raw_tcs3720_to_lux(140000.0), 35000.0);
-        assert_eq!(raw_tcs3720_to_lux(f32::NAN), 0.0);
+    fn raw_light_filter_smooths_and_debounces() {
+        use super::RawLightFilter;
+
+        const S: u64 = 1_000_000_000;
+        let mut f = RawLightFilter::default();
+        // Invalid frames are ignored, even before the first valid one.
+        assert_eq!(f.feed(-1.0, 0), None);
+        assert_eq!(f.feed(f32::NAN, 0), None);
+        assert_eq!(f.feed(f32::INFINITY, 0), None);
+        // First valid sample publishes immediately (lux = clear * 0.25).
+        assert_eq!(f.feed(800.0, S), Some(200.0));
+        // Small indoor jitter does not publish even after the cooldown.
+        for (i, clear) in [780.0, 820.0, 790.0, 810.0, 800.0].into_iter().enumerate() {
+            assert_eq!(f.feed(clear, S + (i as u64 + 1) * S), None);
+        }
+
+        // Brightening: past 1 s cooldown a large change publishes.
+        let mut bright = RawLightFilter::default();
+        assert_eq!(bright.feed(800.0, 0), Some(200.0));
+        assert_eq!(bright.feed(8000.0, S / 2), None); // cooldown not over
+        let published = bright.feed(8000.0, S).expect("brightens after 1 s");
+        assert!(published > 200.0);
+
+        // Dimming: requires 2 s since the last publication.
+        let mut dim = RawLightFilter::default();
+        assert_eq!(dim.feed(8000.0, 0), Some(2000.0));
+        assert_eq!(dim.feed(0.0, S), None);
+        assert_eq!(dim.feed(0.0, 2 * S - 1), None);
+        assert!(dim.feed(0.0, 2 * S).is_some());
+
+        // Reset makes the next valid sample publish immediately.
+        f.reset();
+        assert_eq!(f.feed(-1.0, 10 * S), None);
+        assert_eq!(f.feed(800.0, 10 * S + 1), Some(200.0));
     }
 
     #[test]
