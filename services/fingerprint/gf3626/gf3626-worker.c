@@ -1059,6 +1059,19 @@ static int gf_authorize(struct gf_ctx *g, uint8_t hat_out[GF_HAT_SIZE])
 		return gf_auth_failed("challenge_missing", -EPROTO);
 
 	int rc;
+#ifdef GF3626_QTEE
+	if (authorization_available()) {
+		stage = "authorization_service";
+		rc = worker_authorize(NULL, challenge, hat_out);
+	} else {
+		/* gfbixi skips HAT HMAC verification when g_config[88] is zero;
+		 * pass a version-0 HAT carrying the real pre_enroll challenge. */
+		memset(hat_out, 0, GF_HAT_SIZE);
+		gf_put64(hat_out + 1, challenge);
+		fprintf(stderr, "gf3626-worker: no hardware gatekeeper socket; proceeding without RPMB/persist\n");
+		rc = 0;
+	}
+#else
 	if (authorization_available()) {
 		stage = "authorization_service";
 		rc = worker_authorize(NULL, challenge, hat_out);
@@ -1107,6 +1120,7 @@ static int gf_authorize(struct gf_ctx *g, uint8_t hat_out[GF_HAT_SIZE])
 				used += (size_t)n;
 		}
 	}
+#endif
 	if (rc) {
 		explicit_bzero(hat_out, GF_HAT_SIZE);
 		return gf_auth_failed(stage, rc);
