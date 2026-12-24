@@ -891,6 +891,10 @@ static int gf_process_irq(struct gf_ctx *g, uint32_t *irq_type_out)
 	uint32_t irq_type = gf_get32(buf + GF_IRQ_TYPE_OFF);
 	uint32_t step = gf_get32(buf + GF_IRQ_STEP_OFF);
 	uint32_t op = gf_get32(buf + GF_IRQ_OP_OFF);
+#ifdef GF3626_QTEE
+	fprintf(stderr, "gf3626-worker: irq step1 st=%d irq=0x%x next_step=%u op=%u\n",
+		st, irq_type, step, op);
+#endif
 
 	if (st == 0 && step == 4u) {
 		st = gf_invoke(g, GF_CMD_IRQ, buf, GF_LEN_IRQ);
@@ -909,10 +913,36 @@ static int gf_process_irq(struct gf_ctx *g, uint32_t *irq_type_out)
 		op = gf_get32(buf + GF_IRQ_OP_OFF);
 	}
 	if ((irq_type & GF_IRQ_FINGER_DOWN_MASK) && step == 2u && op != 0x2fu) {
+#ifdef GF3626_QTEE
+		/* Stock hal_milan_irq (libgf_hal.so 0x41818-0x41950) runs the step==2
+		 * finger-down loop with a 0x10e900-byte packet, not 0xd058. */
+		uint8_t *buf2 = calloc(1, GF_LEN_IRQ_STEP2);
+		if (!buf2)
+			return -ENOMEM;
+		memcpy(buf2, buf, GF_LEN_IRQ);
+		gf_put32(buf2 + 0x98u, 0u);
+		gf_put32(buf2 + GF_LEN_IRQ, op);
+		for (int iter = 0; iter < 16; iter++) {
+			st = gf_invoke(g, GF_CMD_IRQ, buf2, GF_LEN_IRQ_STEP2);
+			if (st < 0) {
+				explicit_bzero(buf2, GF_LEN_IRQ_STEP2);
+				free(buf2);
+				return st;
+			}
+			irq_type |= gf_get32(buf2 + GF_IRQ_TYPE_OFF);
+			step = gf_get32(buf2 + GF_IRQ_STEP_OFF);
+			if (st != 0 || step != 2u)
+				break;
+		}
+		memcpy(buf, buf2, GF_LEN_IRQ);
+		explicit_bzero(buf2, GF_LEN_IRQ_STEP2);
+		free(buf2);
+#else
 		st = gf_invoke(g, GF_CMD_IRQ, buf, GF_LEN_IRQ);
 		if (st < 0)
 			return st;
 		irq_type |= gf_get32(buf + GF_IRQ_TYPE_OFF);
+#endif
 	}
 	if (st == (int)GF_ERROR_MATCH_FAIL_AND_RETRY) {
 		st = gf_invoke(g, GF_CMD_IRQ, buf, GF_LEN_IRQ);

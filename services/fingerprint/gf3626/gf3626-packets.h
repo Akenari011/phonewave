@@ -162,6 +162,7 @@
 #define GF_LEN_SET_ACTIVE_GROUP		0x264u	/* stock 0x21bc4: 0x264, gid @ +0x60, name @ +0x64 */
 #undef GF_LEN_IRQ
 #define GF_LEN_IRQ			0xd058u	/* stock 0x4128c: 0xd058 */
+#define GF_LEN_IRQ_STEP2		0x10e900u /* stock 0x41818-0x41950: step==2 loop */
 
 /* DETECT_SENSOR config block starts at GF_DETECT_CFG_OFF (0x60); stock copies
  * 0x1a8 (424) bytes into g_hal_config. These offsets are within that 0x1a8 block:
