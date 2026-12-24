@@ -1148,11 +1148,23 @@ impl State {
                 Reading::Lux(lux)
             }
             (Source::BackLightStrm, msg::MEASUREMENT) => {
-                let Some(clear) = floats().get(4).copied() else {
-                    return;
-                };
-                let Some(lux) = self.raw_light.feed(clear, ssc_ns(e.timestamp)) else {
-                    return;
+                let values = floats();
+                let lux = if let Some(&[c, r, g, b]) = values.get(4..8) {
+                    let Some(lux) = back_tcs3720_crgb_to_lux(c, r, g, b) else {
+                        return;
+                    };
+                    let Some(lux) = self.raw_light.feed_lux(lux, ssc_ns(e.timestamp)) else {
+                        return;
+                    };
+                    lux
+                } else {
+                    let Some(clear) = values.get(4).copied() else {
+                        return;
+                    };
+                    let Some(lux) = self.raw_light.feed(clear, ssc_ns(e.timestamp)) else {
+                        return;
+                    };
+                    lux
                 };
                 Reading::Lux(lux)
             }
@@ -1382,8 +1394,27 @@ fn is_back_light_strm(attrs: &Attributes) -> bool {
             .contains("Back Ambient Light Strm")
 }
 
-/// Smooths the TCS3720 raw Clear channel and publishes only on a noticeable
-/// change after a cooldown, so 5-10 Hz noise does not flicker the backlight.
+/// Converts the rear TCS3720's raw channels, `floats[4..8]` as [C, R, G, B],
+/// to lux with the vendor's `tcs3720_fb_get_lux` formula. `None` for an
+/// invalid frame.
+fn back_tcs3720_crgb_to_lux(c: f32, r: f32, g: f32, b: f32) -> Option<f32> {
+    if !c.is_finite() || !r.is_finite() || !g.is_finite() || !b.is_finite() || c < 0.0 {
+        return None;
+    }
+    let lo_ir = 0.11862 * c - 0.0999386 * r - 0.076289 * g - 0.0967038 * b;
+    let hi_ir = 0.0339346 * c - 0.0253902 * r - 0.0019125 * g - 0.0164973 * b;
+    // Strong infrared light, or a non-positive low-IR estimate, takes the
+    // high-IR curve.
+    let lux = if (c > 0.0 && (c - (r + g + b)).max(0.0) / c > 0.1) || lo_ir <= 0.0 {
+        hi_ir
+    } else {
+        lo_ir
+    };
+    Some(lux.max(0.0))
+}
+
+/// Smooths a TCS3720 light reading and publishes only on a noticeable change
+/// after a cooldown, so 5-10 Hz noise does not flicker the backlight.
 #[derive(Default)]
 struct RawLightFilter {
     smoothed: Option<f32>,
@@ -1396,26 +1427,30 @@ impl RawLightFilter {
         *self = Self::default();
     }
 
+    /// Feeds the raw Clear channel, whose lux is a quarter of its count.
     fn feed(&mut self, clear: f32, ns: u64) -> Option<f32> {
-        if !clear.is_finite() || clear < 0.0 {
+        self.feed_lux(clear * 0.25, ns)
+    }
+
+    fn feed_lux(&mut self, lux: f32, ns: u64) -> Option<f32> {
+        if !lux.is_finite() || lux < 0.0 {
             return None;
         }
-        let lux = clear * 0.25;
         let Some(prev) = self.smoothed else {
             self.smoothed = Some(lux);
             self.published = lux;
             self.published_at = ns;
             return Some(lux);
         };
-        let smoothed = prev * 0.75 + lux * 0.25;
+        let smoothed = prev * 0.65 + lux * 0.35;
         self.smoothed = Some(smoothed);
         let delta = ((smoothed + 1.0).ln() - (self.published + 1.0).ln()).abs();
         let cooldown = if smoothed >= self.published {
-            1_000_000_000
+            500_000_000
         } else {
-            2_000_000_000
+            1_000_000_000
         };
-        if delta >= 0.30 && ns.saturating_sub(self.published_at) >= cooldown {
+        if delta >= 0.18 && ns.saturating_sub(self.published_at) >= cooldown {
             self.published = smoothed;
             self.published_at = ns;
             Some(smoothed)
@@ -1514,24 +1549,75 @@ mod tests {
             assert_eq!(f.feed(clear, S + (i as u64 + 1) * S), None);
         }
 
-        // Brightening: past 1 s cooldown a large change publishes.
+        // Brightening: past the 0.5 s cooldown a large change publishes.
         let mut bright = RawLightFilter::default();
         assert_eq!(bright.feed(800.0, 0), Some(200.0));
-        assert_eq!(bright.feed(8000.0, S / 2), None); // cooldown not over
-        let published = bright.feed(8000.0, S).expect("brightens after 1 s");
+        assert_eq!(bright.feed(8000.0, S / 2 - 1), None); // cooldown not over
+        let published = bright.feed(8000.0, S / 2).expect("brightens after 0.5 s");
         assert!(published > 200.0);
 
-        // Dimming: requires 2 s since the last publication.
+        // Dimming: requires 1 s since the last publication.
         let mut dim = RawLightFilter::default();
         assert_eq!(dim.feed(8000.0, 0), Some(2000.0));
-        assert_eq!(dim.feed(0.0, S), None);
-        assert_eq!(dim.feed(0.0, 2 * S - 1), None);
-        assert!(dim.feed(0.0, 2 * S).is_some());
+        assert_eq!(dim.feed(0.0, S - 1), None);
+        assert!(dim.feed(0.0, S).is_some());
 
         // Reset makes the next valid sample publish immediately.
         f.reset();
         assert_eq!(f.feed(-1.0, 10 * S), None);
         assert_eq!(f.feed(800.0, 10 * S + 1), Some(200.0));
+    }
+
+    #[test]
+    fn raw_light_filter_feed_lux_takes_lux_directly() {
+        use super::RawLightFilter;
+
+        let mut f = RawLightFilter::default();
+        assert_eq!(f.feed_lux(-0.1, 0), None);
+        assert_eq!(f.feed_lux(f32::NAN, 0), None);
+        assert_eq!(f.feed_lux(f32::INFINITY, 0), None);
+        assert_eq!(f.feed_lux(17.9, 0), Some(17.9));
+        // feed(clear) is feed_lux(clear * 0.25).
+        let mut clear = RawLightFilter::default();
+        let mut lux = RawLightFilter::default();
+        assert_eq!(clear.feed(800.0, 0), lux.feed_lux(200.0, 0));
+        // EMA is 0.65 * prev + 0.35 * lux; brightness needs the 0.5 s cooldown.
+        let mut ema = RawLightFilter::default();
+        assert_eq!(ema.feed_lux(100.0, 0), Some(100.0));
+        let smoothed = ema.feed_lux(1000.0, 500_000_000).unwrap();
+        assert!((smoothed - 415.0).abs() < 0.01, "{smoothed}");
+        let mut early = RawLightFilter::default();
+        assert_eq!(early.feed_lux(100.0, 0), Some(100.0));
+        assert_eq!(early.feed_lux(1000.0, 500_000_000 - 1), None);
+    }
+
+    #[test]
+    fn back_tcs3720_crgb_to_lux_matches_the_vendor_formula() {
+        use super::back_tcs3720_crgb_to_lux;
+
+        // An indoor reading takes the low-infrared curve: about 17.9 lux.
+        let indoor = back_tcs3720_crgb_to_lux(694.25, 333.0, 232.25, 139.0).unwrap();
+        assert!((indoor - 17.9).abs() < 0.05, "{indoor}");
+
+        // Strong infrared light takes the high-infrared curve.
+        let strong = back_tcs3720_crgb_to_lux(1000.0, 100.0, 100.0, 100.0).unwrap();
+        assert!((strong - 29.55).abs() < 0.05, "{strong}");
+        // A non-positive low-infrared estimate also takes the high-infrared
+        // curve.
+        let hi_ir = back_tcs3720_crgb_to_lux(300.0, 400.0, 0.0, 0.0).unwrap();
+        assert!((hi_ir - 0.0243).abs() < 0.001, "{hi_ir}");
+        // A negative lux is clamped to zero.
+        assert_eq!(back_tcs3720_crgb_to_lux(0.0, 100.0, 0.0, 0.0), Some(0.0));
+
+        // Invalid frames are ignored.
+        assert_eq!(back_tcs3720_crgb_to_lux(-1.0, 0.0, 0.0, 0.0), None);
+        assert_eq!(back_tcs3720_crgb_to_lux(f32::NAN, 1.0, 1.0, 1.0), None);
+        assert_eq!(back_tcs3720_crgb_to_lux(1.0, f32::INFINITY, 1.0, 1.0), None);
+        assert_eq!(back_tcs3720_crgb_to_lux(1.0, 1.0, f32::NAN, 1.0), None);
+        assert_eq!(
+            back_tcs3720_crgb_to_lux(1.0, 1.0, 1.0, f32::NEG_INFINITY),
+            None
+        );
     }
 
     #[test]
