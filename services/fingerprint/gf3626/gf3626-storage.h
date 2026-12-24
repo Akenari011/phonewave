@@ -591,6 +591,9 @@ static int gf_storage_gp(struct gf_storage_listener *l)
 	uint32_t op = cmd % 4;
 	int fd = -1, ret = -1;
 	errno = 0;
+	int32_t log_offset = 0;
+	uint32_t log_count = 0;
+	size_t log_cap = 0;
 	char name[GF_STORAGE_NAME_LEN], to_name[GF_STORAGE_NAME_LEN];
 	if (gf_storage_resolve(l, cmd, (const char *)req + 4, name))
 		goto done;
@@ -601,11 +604,29 @@ static int gf_storage_gp(struct gf_storage_listener *l)
 				 sizeof(((const tz_gpfile_read_rsp_t *)0)->buf);
 		size_t data_off = op ? offsetof(tz_gpfile_write_req_t, buf) :
 				   offsetof(tz_gpfile_read_rsp_t, buf);
-		if (r->offset < 0 || r->count > cap || data_off + r->count > size ||
-		    (uint64_t)r->offset + r->count > GF_STORAGE_LIMIT) {
+		log_offset = r->offset;
+		log_count = r->count;
+		log_cap = cap;
+		if (r->offset < 0 || (uint64_t)r->offset > GF_STORAGE_LIMIT ||
+		    data_off >= size) {
 			errno = EINVAL;
 			goto done;
 		}
+		size_t max_count = cap;
+		if (size - data_off < max_count)
+			max_count = size - data_off;
+		/* QTEE chunks large templates after num_bytes_*: serve at most one
+		 * request-buffer chunk (and the 4 MiB per-file remainder). */
+		uint32_t count = r->count;
+		if ((uint64_t)count > max_count)
+			count = (uint32_t)max_count;
+		uint64_t remaining = GF_STORAGE_LIMIT - (uint64_t)r->offset;
+		if (!remaining && r->count) {
+			errno = EFBIG;
+			goto done;
+		}
+		if ((uint64_t)count > remaining)
+			count = (uint32_t)remaining;
 		fd = gf_storage_open_mapped(s, name, op ? (O_RDWR | O_CREAT) : O_RDONLY);
 		if (fd < 0)
 			goto done;
@@ -614,8 +635,8 @@ static int gf_storage_gp(struct gf_storage_listener *l)
 			const tz_gpfile_write_req_t *w = (const void *)req;
 			if (w->backup && gf_storage_backup(s, fd, name))
 				goto done;
-			while (moved < r->count) {
-				ssize_t n = pwrite(fd, w->buf + moved, r->count - moved,
+			while (moved < count) {
+				ssize_t n = pwrite(fd, w->buf + moved, count - moved,
 						   (off_t)r->offset + moved);
 				if (n < 0 && errno == EINTR)
 					continue;
@@ -628,8 +649,8 @@ static int gf_storage_gp(struct gf_storage_listener *l)
 			((tz_gpfile_write_rsp_t *)(void *)mem)->num_bytes_written = moved;
 		} else {
 			tz_gpfile_read_rsp_t *o = (void *)mem;
-			while (moved < r->count) {
-				ssize_t n = pread(fd, o->buf + moved, r->count - moved,
+			while (moved < count) {
+				ssize_t n = pread(fd, o->buf + moved, count - moved,
 						  (off_t)r->offset + moved);
 				if (n < 0 && errno == EINTR)
 					continue;
@@ -656,7 +677,8 @@ done:
 	int error = ret ? (errno ? errno : EIO) : 0;
 	((tz_gpfile_err_rsp_t *)(void *)mem)->err = error;
 	if (error)
-		fprintf(stderr, "gf3626-storage GPFS cmd=%#x error=%d\n", cmd, error);
+		fprintf(stderr, "gf3626-storage GPFS cmd=%#x error=%d offset=%d count=%u cap=%zu size=%zu\n",
+			cmd, error, log_offset, log_count, log_cap, size);
 	explicit_bzero(req, size);
 	free(req);
 	return 0;
