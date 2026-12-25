@@ -3,7 +3,7 @@
 //! asks for, then follows its registration. See DESIGN.md, VoLTE.
 
 use std::io;
-use std::net::{IpAddr, Ipv6Addr, SocketAddrV6, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV6, UdpSocket};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::Poll;
@@ -420,11 +420,16 @@ fn bearer_indication(txn: u16, token: &[u8], address: Option<IpAddr>) -> Message
 }
 
 /// The running session's address: IPv6 in TLV 0x25 with its prefix length.
-async fn bearer_address(wds: &Client, family: u8) -> Result<IpAddr, Error> {
+async fn bearer_settings(wds: &Client, family: u8) -> Result<(IpAddr, Message), Error> {
     let msg = Message::request(WDS_GET_CURRENT_SETTINGS).with(0x10, 0xffffu32.to_le_bytes());
     let reply = wds.call(msg, TIMEOUT).await?;
+    let address = parse_bearer_address(&reply, family)?;
+    Ok((address, reply))
+}
+
+fn parse_bearer_address(reply: &Message, family: u8) -> Result<IpAddr, Error> {
     if family == IPV4 {
-        return data::parse_settings(&reply).map(|s| s.address.into());
+        return data::parse_settings(reply).map(|s| s.address.into());
     }
     match reply.tlv(0x25) {
         Some(v) if v.len() >= 16 => {
@@ -433,6 +438,101 @@ async fn bearer_address(wds: &Client, family: u8) -> Result<IpAddr, Error> {
         }
         _ => Err(Error::Malformed("no IPv6 address")),
     }
+}
+
+async fn bearer_address(wds: &Client, family: u8) -> Result<IpAddr, Error> {
+    bearer_settings(wds, family).await.map(|(address, _)| address)
+}
+
+fn format_ipv4_list_tlv(msg: &Message, tag: u8) -> String {
+    match msg.tlv(tag) {
+        None => "absent".to_owned(),
+        Some(&[a, b, c, d]) => {
+            format!("present([{}])", Ipv4Addr::from(u32::from_le_bytes([a, b, c, d])))
+        }
+        Some(v) if !v.is_empty() && v.len() == 1 + usize::from(v[0]) * 4 => {
+            let addrs: Vec<String> = v[1..]
+                .chunks_exact(4)
+                .map(|c| {
+                    Ipv4Addr::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])).to_string()
+                })
+                .collect();
+            format!("present([{}])", addrs.join(","))
+        }
+        Some(v) => format!("present({}B:{})", v.len(), format_hex_compact(v)),
+    }
+}
+
+fn format_0x29_tlv(msg: &Message) -> String {
+    match msg.tlv(0x29) {
+        None => "absent".to_owned(),
+        Some(&[a, b, c, d]) => {
+            format!("present(4B u32={})", u32::from_le_bytes([a, b, c, d]))
+        }
+        Some(v) if v.len() == 16 => {
+            let octets: [u8; 16] = v.try_into().unwrap();
+            format!("present([{}])", Ipv6Addr::from(octets))
+        }
+        Some(v) if !v.is_empty() && v.len() == 1 + usize::from(v[0]) * 16 => {
+            let addrs: Vec<String> = v[1..]
+                .chunks_exact(16)
+                .map(|c| {
+                    let octets: [u8; 16] = c.try_into().unwrap();
+                    Ipv6Addr::from(octets).to_string()
+                })
+                .collect();
+            format!("present([{}])", addrs.join(","))
+        }
+        Some(v) => format!("present({}B:{})", v.len(), format_hex_compact(v)),
+    }
+}
+
+fn format_dns4_tlvs(msg: &Message) -> String {
+    let mut parts = Vec::new();
+    for tag in [0x15u8, 0x16u8] {
+        if let Some(v) = msg.tlv(tag) {
+            if let &[a, b, c, d] = v {
+                parts.push(Ipv4Addr::from(u32::from_le_bytes([a, b, c, d])).to_string());
+            } else {
+                parts.push(format!("{tag:#04x}={}B:{}", v.len(), format_hex_compact(v)));
+            }
+        }
+    }
+    if parts.is_empty() {
+        "absent".to_owned()
+    } else {
+        format!("present([{}])", parts.join(","))
+    }
+}
+
+fn format_dns6_tlvs(msg: &Message) -> String {
+    let mut parts = Vec::new();
+    for tag in [0x27u8, 0x28u8] {
+        if let Some(v) = msg.tlv(tag) {
+            if v.len() == 16 {
+                let octets: [u8; 16] = v.try_into().unwrap();
+                parts.push(Ipv6Addr::from(octets).to_string());
+            } else {
+                parts.push(format!("{tag:#04x}={}B:{}", v.len(), format_hex_compact(v)));
+            }
+        }
+    }
+    if parts.is_empty() {
+        "absent".to_owned()
+    } else {
+        format!("present([{}])", parts.join(","))
+    }
+}
+
+fn bearer_settings_summary(msg: &Message) -> String {
+    format!(
+        "pcscf4(0x22)={} pcscf6/mtu(0x29)={} dns4(0x15/0x16)={} dns6(0x27/0x28)={} tlvs={}",
+        format_ipv4_list_tlv(msg, 0x22),
+        format_0x29_tlv(msg),
+        format_dns4_tlvs(msg),
+        format_dns6_tlvs(msg),
+        tlv_shapes(msg),
+    )
 }
 
 /// A random link-local address: the link only ever talks to the modem.
@@ -523,6 +623,14 @@ fn same_activation(a: &Message, b: &Message) -> bool {
     a.kind == b.kind && a.id == b.id && a.tlvs().eq(b.tlvs())
 }
 
+fn same_activation_except_token(a: &Message, b: &Message) -> bool {
+    a.kind == b.kind
+        && a.id == b.id
+        && a.tlvs()
+            .filter(|(tag, _)| *tag != 0x10)
+            .eq(b.tlvs().filter(|(tag, _)| *tag != 0x10))
+}
+
 /// Whether `msg` repeats the activation that started a bearer: the same valid
 /// 4-byte token (TLV 0x10 present) and the same complete request TLV content
 /// (ignoring txn).
@@ -531,6 +639,24 @@ fn repeats_activation(old: &Message, old_token: &[u8], msg: &Message, token: &[u
         && msg.tlv(0x10) == Some(token)
         && old_token == token
         && same_activation(old, msg)
+}
+
+/// Whether `msg` repeats either the primary activation or an alias lease on
+/// the same live bearer.
+fn matches_bearer_lease(
+    old_activation: &Message,
+    primary: &[u8],
+    aliases: &[Vec<u8>],
+    msg: &Message,
+    token: &[u8],
+) -> bool {
+    if primary == token {
+        return repeats_activation(old_activation, primary, msg, token);
+    }
+    aliases.iter().any(|t| t.as_slice() == token)
+        && valid_token(token)
+        && msg.tlv(0x10) == Some(token)
+        && same_activation_except_token(old_activation, msg)
 }
 
 /// Whether the address WDS reports is still the bearer's own address (and not
@@ -1294,8 +1420,12 @@ impl<'a> Ims<'a> {
                     continue;
                 }
             };
-            match bearer_address(&wds, family).await {
-                Ok(address) => {
+            match bearer_settings(&wds, family).await {
+                Ok((address, reply)) => {
+                    log(format!(
+                        "IMS bearer mux={mux} IPv{family} settings: {}",
+                        bearer_settings_summary(&reply)
+                    ));
                     self.bearers.push(Bearer {
                         wds,
                         handle,
@@ -1327,8 +1457,11 @@ impl<'a> Ims<'a> {
         msg: &Message,
         token: &[u8],
     ) -> Option<(u32, u8, IpAddr, &'static str)> {
-        let old = self.bearers.iter().find(|b| b.token == token)?;
-        if !repeats_activation(&old.activation, &old.token, msg, token) {
+        let old = self
+            .bearers
+            .iter()
+            .find(|b| b.token == token || b.aliases.iter().any(|t| t == token))?;
+        if !matches_bearer_lease(&old.activation, &old.token, &old.aliases, msg, token) {
             return None;
         }
         let address = bearer_address(&old.wds, old.family).await.ok()?;
@@ -1341,8 +1474,6 @@ impl<'a> Ims<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
-
     use super::*;
 
     fn config() -> ImsConfig {
@@ -1755,5 +1886,64 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].0, other);
         assert!(all_leases(&sessions[0].0, &sessions[0].1).contains(&sessions[0].0));
+    }
+
+    #[test]
+    fn reuse_matches_primary_and_alias_leases() {
+        let primary = [0x65u8, 0, 0, 0];
+        let alias = [0x64u8, 0, 0, 0];
+        let other = [0x63u8, 0, 0, 0];
+        let aliases = vec![alias.to_vec()];
+        let first = activate(1, primary);
+        let primary_repeat = activate(2, primary);
+        let alias_repeat = activate(3, alias);
+        let other_repeat = activate(4, other);
+        let changed_alias = Message::request(DCM_ACTIVATE)
+            .with(0x01, [3, b'i', b'm', b's'])
+            .with(0x10, alias)
+            .with(0x11, [1, 0, 0, 0])
+            .with(0x12, [0, 0, 0, 0])
+            .with(0x13, [0, 0, 0, 0]);
+
+        assert!(matches_bearer_lease(&first, &primary, &aliases, &primary_repeat, &primary));
+        assert!(matches_bearer_lease(&first, &primary, &aliases, &alias_repeat, &alias));
+        assert!(!matches_bearer_lease(&first, &primary, &aliases, &other_repeat, &other));
+        assert!(!matches_bearer_lease(&first, &primary, &aliases, &changed_alias, &alias));
+    }
+
+    #[test]
+    fn formats_bearer_settings_pcscf_and_dns_tlvs() {
+        let mut pcscf4 = vec![2u8];
+        pcscf4.extend_from_slice(&Ipv4Addr::new(10, 0, 0, 5).to_bits().to_le_bytes());
+        pcscf4.extend_from_slice(&Ipv4Addr::new(10, 0, 0, 6).to_bits().to_le_bytes());
+        let dns6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let msg = Message::request(WDS_GET_CURRENT_SETTINGS)
+            .with(0x15, Ipv4Addr::new(10, 0, 0, 1).to_bits().to_le_bytes())
+            .with(0x16, Ipv4Addr::new(10, 0, 0, 2).to_bits().to_le_bytes())
+            .with(0x22, pcscf4)
+            .with(0x27, dns6.octets())
+            .with(0x29, 1400u32.to_le_bytes());
+        let summary = bearer_settings_summary(&msg);
+        assert!(summary.contains("pcscf4(0x22)=present([10.0.0.5,10.0.0.6])"), "{summary}");
+        assert!(summary.contains("pcscf6/mtu(0x29)=present(4B u32=1400)"), "{summary}");
+        assert!(summary.contains("dns4(0x15/0x16)=present([10.0.0.1,10.0.0.2])"), "{summary}");
+        assert!(summary.contains("dns6(0x27/0x28)=present([2001:db8::1])"), "{summary}");
+
+        let empty = Message::request(WDS_GET_CURRENT_SETTINGS);
+        let empty_summary = bearer_settings_summary(&empty);
+        assert!(empty_summary.contains("pcscf4(0x22)=absent"), "{empty_summary}");
+        assert!(empty_summary.contains("pcscf6/mtu(0x29)=absent"), "{empty_summary}");
+        assert!(empty_summary.contains("dns4(0x15/0x16)=absent"), "{empty_summary}");
+        assert!(empty_summary.contains("dns6(0x27/0x28)=absent"), "{empty_summary}");
+
+        let pcscf6_addr: Ipv6Addr = "fd00::9".parse().unwrap();
+        let mut pcscf6_list = vec![1u8];
+        pcscf6_list.extend_from_slice(&pcscf6_addr.octets());
+        let v6_msg = Message::request(WDS_GET_CURRENT_SETTINGS).with(0x29, pcscf6_list);
+        assert!(
+            bearer_settings_summary(&v6_msg).contains("pcscf6/mtu(0x29)=present([fd00::9])"),
+            "{}",
+            bearer_settings_summary(&v6_msg)
+        );
     }
 }

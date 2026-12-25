@@ -55,6 +55,56 @@ pub async fn open_port(dpm: &Client, endpoint: Endpoint, rx: u32, tx: u32) -> Re
     dpm.call(msg, TIMEOUT).await.map(drop)
 }
 
+/// Values the modem returned for WDA Set Data Format (0x0020).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DataFormat {
+    /// TLV 0x11: link layer protocol.
+    pub link_prot: Option<u32>,
+    /// TLV 0x12: uplink data aggregation protocol.
+    pub ul_agg: Option<u32>,
+    /// TLV 0x13: downlink data aggregation protocol.
+    pub dl_agg: Option<u32>,
+    /// TLV 0x15: downlink data aggregation max datagrams.
+    pub dl_max_datagrams: Option<u32>,
+    /// TLV 0x16: downlink data aggregation max size.
+    pub dl_max_size: Option<u32>,
+}
+
+fn u32_tlv(msg: &Message, t: u8) -> Option<u32> {
+    match msg.tlv(t) {
+        Some(&[a, b, c, d]) => Some(u32::from_le_bytes([a, b, c, d])),
+        _ => None,
+    }
+}
+
+pub fn parse_data_format(msg: &Message) -> DataFormat {
+    DataFormat {
+        link_prot: u32_tlv(msg, 0x11),
+        ul_agg: u32_tlv(msg, 0x12),
+        dl_agg: u32_tlv(msg, 0x13),
+        dl_max_datagrams: u32_tlv(msg, 0x15),
+        dl_max_size: u32_tlv(msg, 0x16),
+    }
+}
+
+impl std::fmt::Display for DataFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let opt = |v: Option<u32>| match v {
+            Some(n) => n.to_string(),
+            None => "-".to_owned(),
+        };
+        write!(
+            f,
+            "link_prot={} ul_agg={} dl_agg={} dl_max_datagrams={} dl_max_size={}",
+            opt(self.link_prot),
+            opt(self.ul_agg),
+            opt(self.dl_agg),
+            opt(self.dl_max_datagrams),
+            opt(self.dl_max_size),
+        )
+    }
+}
+
 /// Raw IP in QMAPv5 both ways, which the kernel's rmnet expects.
 pub async fn set_format(
     wda: &Client,
@@ -69,7 +119,10 @@ pub async fn set_format(
         .with(0x15, dl_datagrams.to_le_bytes())
         .with(0x16, dl_size.to_le_bytes())
         .with(0x17, endpoint.bytes());
-    wda.call(msg, TIMEOUT).await.map(drop)
+    let reply = wda.call(msg, TIMEOUT).await?;
+    let negotiated = parse_data_format(&reply);
+    crate::daemon::log(format!("WDA data format negotiated: {negotiated}"));
+    Ok(())
 }
 
 /// Ties this WDS client's session to `mux_id` on `endpoint`.
@@ -293,5 +346,35 @@ mod tests {
         let (status, why) = parse_status(&msg).unwrap();
         assert_eq!(status, Status::Disconnected);
         assert_eq!((why.reason, why.verbose), (Some(2), Some((3, 0x21))));
+    }
+
+    #[test]
+    fn parses_data_format_response() {
+        let msg = Message::request(WDA_SET_DATA_FORMAT)
+            .with(0x11, 2u32.to_le_bytes())
+            .with(0x12, 9u32.to_le_bytes())
+            .with(0x13, 9u32.to_le_bytes())
+            .with(0x15, 32u32.to_le_bytes())
+            .with(0x16, 16384u32.to_le_bytes());
+        let fmt = parse_data_format(&msg);
+        assert_eq!(
+            fmt,
+            DataFormat {
+                link_prot: Some(2),
+                ul_agg: Some(9),
+                dl_agg: Some(9),
+                dl_max_datagrams: Some(32),
+                dl_max_size: Some(16384),
+            }
+        );
+        assert_eq!(
+            fmt.to_string(),
+            "link_prot=2 ul_agg=9 dl_agg=9 dl_max_datagrams=32 dl_max_size=16384"
+        );
+        let partial = Message::request(WDA_SET_DATA_FORMAT).with(0x11, 2u32.to_le_bytes());
+        assert_eq!(
+            parse_data_format(&partial).to_string(),
+            "link_prot=2 ul_agg=- dl_agg=- dl_max_datagrams=- dl_max_size=-"
+        );
     }
 }

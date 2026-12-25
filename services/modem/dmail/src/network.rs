@@ -361,8 +361,8 @@ pub struct VoicePreference {
     pub service_domain: Option<u32>,
 }
 
-/// The preference dmail keeps: data-centric while IMS is off, voice-centric
-/// while IMS registers or is registered. Voice over PS is preferred and the
+/// The preference dmail keeps: data-centric while IMS is off or registering,
+/// voice-centric once IMS is registered. Voice over PS is preferred and the
 /// service domain is PS only either way: CS preferred makes the modem leave
 /// 5G SA/NSA for a circuit-switched voice domain (bixi, 2026-12-22); service
 /// domain PS only stops NR5G SA/NSA falling back to LTE (bixi, 2026-12-23).
@@ -444,13 +444,19 @@ pub async fn voice_preference(nas: &Client) -> Result<VoicePreference, Error> {
 }
 
 /// The Set System Selection Preference request for usage, voice domain and
-/// service domain preference, until the modem restarts. The service domain
-/// is always PS only (TLV 0x18, a u32): it keeps NR5G SA/NSA from falling
+/// service domain preference, until the modem restarts. Unset service domain
+/// defaults to PS only (TLV 0x18, a u32): it keeps NR5G SA/NSA from falling
 /// back to LTE.
 pub fn voice_preference_request(preference: &VoicePreference) -> Message {
     let mut msg = Message::request(SET_SELECTION_PREFERENCE)
         .with(0x17, [UNTIL_POWER_CYCLE])
-        .with(0x18, SERVICE_DOMAIN_PS_ONLY.to_le_bytes());
+        .with(
+            0x18,
+            preference
+                .service_domain
+                .unwrap_or(SERVICE_DOMAIN_PS_ONLY)
+                .to_le_bytes(),
+        );
     if let Some(usage) = preference.usage {
         msg = msg.with(0x21, usage.to_le_bytes());
     }
@@ -919,6 +925,20 @@ mod tests {
         assert_eq!(service_domain_name(got.service_domain), "unset");
         assert_ne!(got, wanted_voice_preference(false));
         assert_eq!(service_domain_name(Some(SERVICE_DOMAIN_CS_PS)), "CS + PS");
+        // When unset, voice_preference_request defaults TLV 0x18 to PS only.
+        assert_eq!(
+            voice_preference_request(&got).tlv(0x18),
+            Some(&SERVICE_DOMAIN_PS_ONLY.to_le_bytes()[..])
+        );
+        // When explicitly set, voice_preference_request preserves the input.
+        let cs_ps = VoicePreference {
+            service_domain: Some(SERVICE_DOMAIN_CS_PS),
+            ..got
+        };
+        assert_eq!(
+            voice_preference_request(&cs_ps).tlv(0x18),
+            Some(&SERVICE_DOMAIN_CS_PS.to_le_bytes()[..])
+        );
     }
 
     #[test]

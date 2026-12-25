@@ -66,6 +66,27 @@ const PS_REFUSED: [u8; 3] = [7, 8, 14];
 const GNSS_SESSION: u8 = 1;
 /// After a failed XTRA download or injection, the next try waits this long.
 const XTRA_RETRY: Duration = Duration::from_secs(600);
+/// Minimum interval between identical SetSystemSelectionPreference writes.
+const VOICE_PREF_DEBOUNCE: Duration = Duration::from_secs(2);
+
+fn voice_preference_for_ims(ims: Registration) -> network::VoicePreference {
+    network::wanted_voice_preference(ims == Registration::Registered)
+}
+
+fn should_send_voice_preference(
+    last: Option<(Instant, network::VoicePreference)>,
+    want: network::VoicePreference,
+    now: Instant,
+) -> bool {
+    match last {
+        Some((at, prev))
+            if prev == want && now.saturating_duration_since(at) < VOICE_PREF_DEBOUNCE =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
 
 pub(crate) fn log(what: impl std::fmt::Display) {
     eprintln!("dmail: {what}");
@@ -401,6 +422,7 @@ impl Daemon<'_> {
             dns_default: None,
             calls: Vec::new(),
             ims: Registration::Off,
+            voice_pref_sent: None,
             shown: None,
             gnss: None,
             events,
@@ -981,6 +1003,9 @@ struct Life {
     /// The modem's calls.
     calls: Vec<Tracked>,
     ims: Registration,
+    /// Last voice preference written by `hold_voice_preference`, to debounce
+    /// repeated identical updates during indication storms.
+    voice_pref_sent: Option<(Instant, network::VoicePreference)>,
     /// The network type last published, to log changes in the serving radios
     /// or NR5G state even when Modem1.Technology stays the same.
     shown: Option<network::Shown>,
@@ -1302,16 +1327,20 @@ impl Life {
         }
     }
 
-    /// VoLTE preferred while IMS is registered or trying to; data-centric
-    /// otherwise, with PS voice preferred and service domain PS only either
-    /// way so the modem does not leave 5G SA/NSA for a circuit-switched
-    /// voice domain (bixi, 2026-12-22) or fall back to LTE (bixi, 2026-12-23).
-    /// The carrier profile loads once the SIM opens and sets its own
-    /// preference; dmail follows selection preference indications and puts
-    /// this back. See DESIGN.md, Boot, step 4, and VoLTE.
-    async fn hold_voice_preference(&self) {
+    /// VoLTE preferred only while IMS is registered; data-centric while IMS is
+    /// off or still registering, with PS voice preferred and service domain PS
+    /// only either way so the modem does not leave 5G SA/NSA for a
+    /// circuit-switched voice domain (bixi, 2026-12-22) or fall back to LTE
+    /// while IMS retries (bixi, 2026-12-23, 2026-12-25). The carrier profile
+    /// loads once the SIM opens and sets its own preference; dmail follows
+    /// selection preference indications and puts this back, debounced for 2 s
+    /// against indication storms. See DESIGN.md, Boot, step 4, and VoLTE.
+    async fn hold_voice_preference(&mut self) {
+        let want = voice_preference_for_ims(self.ims);
+        if !should_send_voice_preference(self.voice_pref_sent, want, Instant::now()) {
+            return;
+        }
         let nas = &self.m.nas;
-        let want = network::wanted_voice_preference(self.ims != Registration::Off);
         match network::voice_preference(nas).await {
             Ok(got) if got == want => {}
             Ok(got) => {
@@ -1320,8 +1349,9 @@ impl Life {
                     network::voice_preference_text(&got),
                     network::voice_preference_text(&want),
                 ));
-                if let Err(e) = network::set_voice_preference(nas, &want).await {
-                    log(format!("voice preference: {e}"));
+                match network::set_voice_preference(nas, &want).await {
+                    Ok(()) => self.voice_pref_sent = Some((Instant::now(), want)),
+                    Err(e) => log(format!("voice preference: {e}")),
                 }
             }
             Err(e) => log(format!("voice preference: {e}")),
@@ -2468,5 +2498,42 @@ mod tests {
         // The judgment the daemon uses compares with the published type.
         assert!(radio_changed(shown.technology.as_str(), "none"));
         assert!(!radio_changed(shown.technology.as_str(), "5g"));
+    }
+
+    #[test]
+    fn voice_preference_uses_voice_centric_only_when_registered() {
+        let off = voice_preference_for_ims(Registration::Off);
+        let registering = voice_preference_for_ims(Registration::Registering);
+        let registered = voice_preference_for_ims(Registration::Registered);
+        assert_eq!(off.usage, Some(network::DATA_CENTRIC));
+        assert_eq!(registering.usage, Some(network::DATA_CENTRIC));
+        assert_eq!(registered.usage, Some(network::VOICE_CENTRIC));
+        for p in [off, registering, registered] {
+            assert_eq!(p.voice, Some(network::VOICE_PS_PREFERRED));
+            assert_eq!(p.service_domain, Some(network::SERVICE_DOMAIN_PS_ONLY));
+        }
+    }
+
+    #[test]
+    fn voice_preference_debounce_suppresses_identical_writes_within_two_seconds() {
+        let data = voice_preference_for_ims(Registration::Off);
+        let voice = voice_preference_for_ims(Registration::Registered);
+        let t0 = Instant::now();
+        assert!(should_send_voice_preference(None, data, t0));
+        assert!(!should_send_voice_preference(
+            Some((t0, data)),
+            data,
+            t0 + Duration::from_millis(1999)
+        ));
+        assert!(should_send_voice_preference(
+            Some((t0, data)),
+            data,
+            t0 + VOICE_PREF_DEBOUNCE
+        ));
+        assert!(should_send_voice_preference(
+            Some((t0, data)),
+            voice,
+            t0 + Duration::from_millis(100)
+        ));
     }
 }
