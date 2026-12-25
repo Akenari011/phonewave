@@ -41,9 +41,8 @@ const BEARER_MUX: u8 = 3;
 /// Candidate mux IDs for concurrent IMS bearers; avoids rmnet_data0 (1) and linklocal (4).
 const BEARER_MUX_POOL: &[u8] = &[BEARER_MUX, 5, 6, 7, 8, 9, 10, 11, 12];
 const BEARER_APN: &str = "ims";
-/// The modem profile the bearer runs on.
-const BEARER_PROFILE: u8 = 2;
 const NO_PROFILE: u8 = 0xff;
+const PROFILE_TYPE_3GPP: u8 = 0;
 /// WDS's verbose end reason kind "internal" and its invalid profile id reason.
 const VERBOSE_INTERNAL: u16 = 2;
 const VERBOSE_INVALID_PROFILE_ID: u16 = 235;
@@ -57,6 +56,8 @@ const CALL_EMBEDDED: u8 = 1;
 const TECHNOLOGY_LINK_LOCAL: u16 = 0x8888;
 
 const WDS_START_NETWORK: u16 = 0x20;
+const WDS_GET_PROFILE_LIST: u16 = 0x2a;
+const WDS_GET_PROFILE_SETTINGS: u16 = 0x2b;
 const WDS_GET_CURRENT_SETTINGS: u16 = 0x2d;
 const WDS_SET_IP_FAMILY: u16 = 0x4d;
 const QOS: u32 = 0x04;
@@ -581,10 +582,10 @@ async fn start(wds: &Client, msg: Message) -> Result<u32, Error> {
 }
 
 /// The usual WDS Start: the bearer's modem profile, IPv6 or IPv4.
-fn start_profile_msg(family: u8) -> Message {
+fn start_profile_msg(profile: u8, family: u8) -> Message {
     Message::request(WDS_START_NETWORK)
         .with(0x19, [family])
-        .with(0x31, [BEARER_PROFILE])
+        .with(0x31, [profile])
         .with(0x32, [NO_PROFILE])
         .with(0x35, [CALL_EMBEDDED])
 }
@@ -595,6 +596,130 @@ fn start_apn_msg(family: u8) -> Message {
         .with(0x14, BEARER_APN.as_bytes())
         .with(0x19, [family])
         .with(0x35, [CALL_EMBEDDED])
+}
+
+/// Picks the initial WDS Start request: discovered 3GPP IMS profile if found,
+/// otherwise APN-only (`ims`) without guessing a hardcoded profile id.
+fn initial_start_msg(profile: Option<u8>, family: u8) -> (String, Message) {
+    match profile {
+        Some(prof) => (format!("profile({prof})"), start_profile_msg(prof, family)),
+        None => ("apn".to_owned(), start_apn_msg(family)),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WdsProfileEntry {
+    profile_type: u8,
+    profile_index: u8,
+    name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WdsProfileSettings {
+    apn: Option<String>,
+    pdp_type: Option<u8>,
+}
+
+fn profile_list_request(profile_type: u8) -> Message {
+    Message::request(WDS_GET_PROFILE_LIST).with(0x10, [profile_type])
+}
+
+fn profile_settings_request(profile_type: u8, profile_index: u8) -> Message {
+    Message::request(WDS_GET_PROFILE_SETTINGS).with(0x01, [profile_type, profile_index])
+}
+
+/// Parse WDS Get Profile List (0x002A) response TLV 0x01:
+/// `count: u8`, followed by `count` variable-length records of
+/// `(profile_type: u8, profile_index: u8, name_len: u8, name: [u8; name_len])`.
+fn parse_profile_list(msg: &Message) -> Vec<WdsProfileEntry> {
+    let Some(raw) = msg.tlv(0x01) else {
+        return Vec::new();
+    };
+    let Some((&count, mut rest)) = raw.split_first() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        if rest.len() < 3 {
+            break;
+        }
+        let profile_type = rest[0];
+        let profile_index = rest[1];
+        let name_len = usize::from(rest[2]);
+        let Some(name_bytes) = rest.get(3..3 + name_len) else {
+            break;
+        };
+        let name = String::from_utf8_lossy(name_bytes)
+            .trim_matches('\0')
+            .trim()
+            .to_owned();
+        out.push(WdsProfileEntry {
+            profile_type,
+            profile_index,
+            name,
+        });
+        rest = &rest[3 + name_len..];
+    }
+    out
+}
+
+/// Parse WDS Get Profile Settings (0x002B) response APN (TLV 0x14) and PDP Type (TLV 0x11).
+fn parse_profile_settings(msg: &Message) -> WdsProfileSettings {
+    let apn = msg.tlv(0x14).and_then(|raw| {
+        let text = String::from_utf8_lossy(raw)
+            .trim_matches('\0')
+            .trim()
+            .to_owned();
+        (!text.is_empty()).then_some(text)
+    });
+    let pdp_type = msg.tlv(0x11).and_then(|v| (v.len() == 1).then_some(v[0]));
+    WdsProfileSettings { apn, pdp_type }
+}
+
+/// Read-only WDS discovery of the first 3GPP profile whose APN equals `ims`
+/// (case-insensitive).
+async fn discover_ims_profile(wds: &Client) -> Option<u8> {
+    let list_reply = match wds.call(profile_list_request(PROFILE_TYPE_3GPP), TIMEOUT).await {
+        Ok(reply) => reply,
+        Err(e) => {
+            log(format!(
+                "WDS 3GPP profile list query failed: {e}; falling back to APN"
+            ));
+            return None;
+        }
+    };
+    let entries = parse_profile_list(&list_reply);
+    let mut summary = Vec::new();
+    let mut matched = None;
+    for entry in entries
+        .into_iter()
+        .filter(|e| e.profile_type == PROFILE_TYPE_3GPP)
+    {
+        let settings = wds
+            .call(
+                profile_settings_request(PROFILE_TYPE_3GPP, entry.profile_index),
+                TIMEOUT,
+            )
+            .await
+            .ok()
+            .map(|reply| parse_profile_settings(&reply));
+        let apn = settings.as_ref().and_then(|s| s.apn.as_deref());
+        let pdp = settings.as_ref().and_then(|s| s.pdp_type);
+        let apn_disp = apn.unwrap_or("-");
+        match pdp {
+            Some(p) => summary.push(format!("{}={apn_disp}(pdp={p})", entry.profile_index)),
+            None => summary.push(format!("{}={apn_disp}", entry.profile_index)),
+        }
+        if matched.is_none() && apn.is_some_and(|a| a.eq_ignore_ascii_case(BEARER_APN)) {
+            matched = Some(entry.profile_index);
+        }
+    }
+    if summary.is_empty() {
+        log("WDS 3GPP profiles: none");
+    } else {
+        log(format!("WDS 3GPP profiles: {}", summary.join(" ")));
+    }
+    matched
 }
 
 /// Whether a WDS Start reply is the explicit invalid profile id failure
@@ -700,7 +825,7 @@ struct Bearer {
     mux: u8,
     family: u8,
     address: IpAddr,
-    mode: &'static str,
+    mode: String,
     /// The DCM Activate that started this bearer, to recognise a repeat.
     activation: Message,
 }
@@ -1337,7 +1462,7 @@ impl<'a> Ims<'a> {
         &mut self,
         msg: &Message,
         token: Vec<u8>,
-    ) -> Result<(u32, u8, IpAddr, &'static str, bool), String> {
+    ) -> Result<(u32, u8, IpAddr, String, bool), String> {
         if let Some((handle, mux, address, mode)) = self.reuse_bearer(msg, &token).await {
             return Ok((handle, mux, address, mode, true));
         }
@@ -1346,6 +1471,8 @@ impl<'a> Ims<'a> {
         let mux = alloc_bearer_mux(&used)
             .ok_or_else(|| "no free IMS bearer mux ID".to_owned())?;
         let mut refused = Vec::new();
+        let mut profile_queried = false;
+        let mut discovered_profile = None;
         for family in [IPV6, IPV4] {
             let wds = wds_on(
                 self.endpoint,
@@ -1354,16 +1481,22 @@ impl<'a> Ims<'a> {
                 family,
             )
             .await?;
-            let mut mode = "profile";
+            if !profile_queried {
+                discovered_profile = discover_ims_profile(&wds).await;
+                profile_queried = true;
+            }
+            let (mut mode, start_msg) = initial_start_msg(discovered_profile, family);
             let mut reply = wds
-                .request(start_profile_msg(family), START_TIMEOUT)
+                .request(start_msg, START_TIMEOUT)
                 .await
                 .map_err(|e| e.to_string())?;
-            if invalid_profile_id(&reply) {
+            if let Some(prof) = discovered_profile
+                && invalid_profile_id(&reply)
+            {
                 log(format!(
-                    "IMS bearer mux={mux} IPv{family} profile invalid (verbose internal 235), retrying with APN"
+                    "IMS bearer mux={mux} IPv{family} profile {prof} invalid (verbose internal 235), retrying with APN"
                 ));
-                mode = "apn";
+                mode = "apn".to_owned();
                 reply = wds
                     .request(start_apn_msg(family), START_TIMEOUT)
                     .await
@@ -1413,7 +1546,7 @@ impl<'a> Ims<'a> {
                             ));
                             // Never stop any handle here: both the failed new
                             // start (no session handle) and the owner stay up.
-                            return Ok((old.handle, old.mux, address, "shared", true));
+                            return Ok((old.handle, old.mux, address, "shared".to_owned(), true));
                         }
                     }
                     refused.push(format!("IPv{family} ({mode}): {e}, {why}"));
@@ -1434,7 +1567,7 @@ impl<'a> Ims<'a> {
                         mux,
                         family,
                         address,
-                        mode,
+                        mode: mode.clone(),
                         activation: msg.clone(),
                     });
                     return Ok((handle, mux, address, mode, false));
@@ -1456,7 +1589,7 @@ impl<'a> Ims<'a> {
         &self,
         msg: &Message,
         token: &[u8],
-    ) -> Option<(u32, u8, IpAddr, &'static str)> {
+    ) -> Option<(u32, u8, IpAddr, String)> {
         let old = self
             .bearers
             .iter()
@@ -1468,7 +1601,7 @@ impl<'a> Ims<'a> {
         if !still_active_address(old.address, address) {
             return None;
         }
-        Some((old.handle, old.mux, address, old.mode))
+        Some((old.handle, old.mux, address, old.mode.clone()))
     }
 }
 
@@ -1696,10 +1829,10 @@ mod tests {
 
     #[test]
     fn wds_start_stays_profile_first_and_retries_apn_without_profile_tlvs() {
-        let profile = start_profile_msg(IPV6);
+        let profile = start_profile_msg(3, IPV6);
         assert_eq!(profile.id, WDS_START_NETWORK);
         assert_eq!(profile.tlv(0x19), Some(&[IPV6][..]));
-        assert_eq!(profile.tlv(0x31), Some(&[BEARER_PROFILE][..]));
+        assert_eq!(profile.tlv(0x31), Some(&[3][..]));
         assert_eq!(profile.tlv(0x32), Some(&[NO_PROFILE][..]));
         assert_eq!(profile.tlv(0x35), Some(&[CALL_EMBEDDED][..]));
         assert_eq!(profile.tlv(0x14), None);
@@ -1712,6 +1845,68 @@ mod tests {
         assert_eq!(apn.tlv(0x31), None);
         assert_eq!(apn.tlv(0x32), None);
         assert_eq!(apn.tlv(0x34), None);
+    }
+
+    #[test]
+    fn parses_wds_profile_list_and_settings_and_falls_back_to_apn() {
+        let list_req = profile_list_request(PROFILE_TYPE_3GPP);
+        assert_eq!(list_req.id, WDS_GET_PROFILE_LIST);
+        assert_eq!(list_req.tlv(0x10), Some(&[0u8][..]));
+
+        let settings_req = profile_settings_request(PROFILE_TYPE_3GPP, 3);
+        assert_eq!(settings_req.id, WDS_GET_PROFILE_SETTINGS);
+        assert_eq!(settings_req.tlv(0x01), Some(&[0u8, 3u8][..]));
+
+        // Variable-length records: (type, index, name_len, name...)
+        let mut raw = vec![3u8];
+        raw.extend_from_slice(&[0, 1, 5]);
+        raw.extend_from_slice(b"3gnet");
+        raw.extend_from_slice(&[1, 2, 0]); // 3GPP2 empty name
+        raw.extend_from_slice(&[0, 3, 4]);
+        raw.extend_from_slice(b"ims\0");
+        let list_reply = Message::request(WDS_GET_PROFILE_LIST).with(0x01, raw);
+        let entries = parse_profile_list(&list_reply);
+        assert_eq!(
+            entries,
+            vec![
+                WdsProfileEntry { profile_type: 0, profile_index: 1, name: "3gnet".into() },
+                WdsProfileEntry { profile_type: 1, profile_index: 2, name: "".into() },
+                WdsProfileEntry { profile_type: 0, profile_index: 3, name: "ims".into() },
+            ]
+        );
+
+        // Missing or truncated profile list TLV stops safely.
+        assert!(parse_profile_list(&Message::request(WDS_GET_PROFILE_LIST)).is_empty());
+        let truncated = Message::request(WDS_GET_PROFILE_LIST).with(0x01, [2u8, 0, 1, 5, b'a', b'b']);
+        assert!(parse_profile_list(&truncated).is_empty());
+
+        // Profile settings: APN (0x14) trimmed of NULs + PDP type (0x11).
+        let settings_ims = Message::request(WDS_GET_PROFILE_SETTINGS)
+            .with(0x14, b"\0IMS\0\0")
+            .with(0x11, [3u8]);
+        let parsed_ims = parse_profile_settings(&settings_ims);
+        assert_eq!(parsed_ims.apn.as_deref(), Some("IMS"));
+        assert_eq!(parsed_ims.pdp_type, Some(3));
+        assert!(parsed_ims.apn.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(BEARER_APN)));
+
+        let settings_empty = Message::request(WDS_GET_PROFILE_SETTINGS)
+            .with(0x14, b"\0\0")
+            .with(0x11, [0u8, 1u8]);
+        assert_eq!(parse_profile_settings(&settings_empty), WdsProfileSettings { apn: None, pdp_type: None });
+
+        // Discovered profile -> profile(N); no match -> start_apn_msg directly.
+        let (mode_prof, msg_prof) = initial_start_msg(Some(3), IPV6);
+        assert_eq!(mode_prof, "profile(3)");
+        assert_eq!(msg_prof.tlv(0x31), Some(&[3u8][..]));
+        assert_eq!(msg_prof.tlv(0x32), Some(&[NO_PROFILE][..]));
+        assert_eq!(msg_prof.tlv(0x14), None);
+
+        let (mode_apn, msg_apn) = initial_start_msg(None, IPV6);
+        assert_eq!(mode_apn, "apn");
+        assert_eq!(msg_apn.tlv(0x14), Some(&b"ims"[..]));
+        assert_eq!(msg_apn.tlv(0x19), Some(&[IPV6][..]));
+        assert_eq!(msg_apn.tlv(0x31), None);
+        assert_eq!(msg_apn.tlv(0x32), None);
     }
 
     fn activate(txn: u16, token: [u8; 4]) -> Message {
