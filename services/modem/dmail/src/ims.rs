@@ -31,6 +31,15 @@ const ATTEMPT: Duration = Duration::from_secs(600);
 /// Between attempts, doubling up to the last.
 const FIRST_PAUSE: Duration = Duration::from_secs(600);
 const LAST_PAUSE: Duration = Duration::from_secs(3600);
+/// Backoff before rebuilding an IMS session after registration is lost and
+/// no IMS bearer remains.
+const RECONNECT_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(20),
+    Duration::from_secs(60),
+    Duration::from_secs(180),
+];
+/// Brief pause after tearing down an IMS session before calling `Ims::open()`.
+const REBUILD_SETTLE: Duration = Duration::from_secs(2);
 /// Reject causes that stop packet service: 3GPP TS 24.301, 7, 8 and 14.
 const PS_REFUSED: [u8; 3] = [7, 8, 14];
 
@@ -313,17 +322,124 @@ pub async fn run(
     endpoint: Endpoint,
     report: impl Fn(Registration),
 ) {
+    let mut attempt_pause = FIRST_PAUSE;
+    let mut reconnect_step = 0usize;
     loop {
         report(Registration::Registering);
         let result = match Ims::open(&config, &parent, endpoint).await {
-            Ok(mut ims) => ims.serve(&report).await,
+            Ok(mut ims) => {
+                ims.serve(&report, &mut attempt_pause, &mut reconnect_step)
+                    .await
+            }
             Err(e) => Err(e),
         };
-        if let Err(e) = result {
-            log(format!("{e}; again in a minute"));
-        }
+        let wait = match result {
+            Ok(ServeOutcome::Reconnect(reason)) => {
+                log(format!("{reason}; reopening IMS session"));
+                REBUILD_SETTLE
+            }
+            Err(e) => {
+                log(format!("{e}; again in a minute"));
+                RESTART
+            }
+        };
         report(Registration::Off);
-        Timer::after(RESTART).await;
+        Timer::after(wait).await;
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ServeOutcome {
+    /// Tear down `Ims` (bearers, DCM, link-local, rmnet_ims0) and reopen.
+    Reconnect(String),
+}
+
+/// Indices of live bearers eligible for sharing on WDS internal 236.
+/// Same-family bearers come first; pass `None` for cross-family fallback
+/// after both IP families fail to start a separate bearer.
+fn share_candidate_indices(families: &[u8], wanted_family: Option<u8>) -> Vec<usize> {
+    match wanted_family {
+        Some(f) => families
+            .iter()
+            .enumerate()
+            .filter(|(_, bf)| **bf == f)
+            .map(|(i, _)| i)
+            .collect(),
+        None => (0..families.len()).collect(),
+    }
+}
+
+/// Tracks post-activity loss of registration and all IMS bearers so dmail
+/// reopens link-local/DCM instead of waiting indefinitely on a quiet modem.
+struct ReconnectWatch {
+    seen_active: bool,
+    step: usize,
+    reconnect_at: Option<Instant>,
+}
+
+impl ReconnectWatch {
+    fn new(step: usize) -> Self {
+        Self {
+            seen_active: false,
+            step: step.min(RECONNECT_BACKOFF.len() - 1),
+            reconnect_at: None,
+        }
+    }
+
+    fn delay(&self) -> Duration {
+        RECONNECT_BACKOFF[self.step.min(RECONNECT_BACKOFF.len() - 1)]
+    }
+
+    fn wake(&self) -> Option<Instant> {
+        self.reconnect_at
+    }
+
+    fn disarm(&mut self) {
+        self.reconnect_at = None;
+    }
+
+    fn mark_active(&mut self) {
+        self.seen_active = true;
+        self.reconnect_at = None;
+    }
+
+    fn arm_if_idle(&mut self, registered: bool, bearers_empty: bool, now: Instant) {
+        if self.seen_active && !registered && bearers_empty && self.reconnect_at.is_none() {
+            let delay = self.delay();
+            log(format!(
+                "IMS registration lost with no active bearer; reopening in {} s if idle",
+                delay.as_secs()
+            ));
+            self.reconnect_at = Some(now + delay);
+        }
+    }
+
+    fn on_registered(&mut self, up: bool, bearers_empty: bool, now: Instant) {
+        if up {
+            self.seen_active = true;
+            self.step = 0;
+            self.reconnect_at = None;
+        } else {
+            self.arm_if_idle(false, bearers_empty, now);
+        }
+    }
+
+    fn on_bearers_changed(&mut self, registered: bool, bearers_empty: bool, now: Instant) {
+        if !bearers_empty {
+            self.mark_active();
+        } else {
+            self.arm_if_idle(registered, true, now);
+        }
+    }
+
+    fn poll_timer(&mut self, now: Instant) -> Option<Duration> {
+        if self.reconnect_at.is_some_and(|at| at <= now) {
+            let used = self.delay();
+            self.reconnect_at = None;
+            self.step = (self.step + 1).min(RECONNECT_BACKOFF.len() - 1);
+            return Some(used);
+        }
+        None
     }
 }
 
@@ -876,6 +992,13 @@ fn all_leases(primary: &[u8], aliases: &[Vec<u8>]) -> Vec<Vec<u8>> {
 /// When VoLTE is preferred: while IMS is registered, and while an attempt to
 /// register lasts. The modem only registers with VoLTE preferred; without
 /// IMS, a network may refuse packet service. See DESIGN.md, VoLTE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimerAction {
+    Report(Registration),
+    /// The retry pause elapsed: tear down and reopen the IMS session.
+    Reconnect,
+}
+
 struct Attempt {
     registered: bool,
     give_up_at: Option<Instant>,
@@ -884,12 +1007,17 @@ struct Attempt {
 }
 
 impl Attempt {
+    #[cfg(test)]
     fn start() -> Self {
+        Self::start_with_pause(FIRST_PAUSE)
+    }
+
+    fn start_with_pause(pause: Duration) -> Self {
         Self {
             registered: false,
             give_up_at: Some(Instant::now() + ATTEMPT),
             retry_at: None,
-            pause: FIRST_PAUSE,
+            pause,
         }
     }
 
@@ -928,16 +1056,16 @@ impl Attempt {
         Some(Registration::Off)
     }
 
-    fn timer(&mut self, now: Instant) -> Option<Registration> {
+    fn timer_action(&mut self, now: Instant) -> Option<TimerAction> {
         if self.give_up_at.is_some_and(|at| at <= now) {
             let why = format!("not registered in {} minutes", ATTEMPT.as_secs() / 60);
-            return self.give_up(now, &why);
+            return self.give_up(now, &why).map(TimerAction::Report);
         }
         if self.retry_at.is_some_and(|at| at <= now) {
             log("trying again");
             self.retry_at = None;
             self.give_up_at = Some(now + ATTEMPT);
-            return Some(Registration::Registering);
+            return Some(TimerAction::Reconnect);
         }
         None
     }
@@ -1125,16 +1253,27 @@ impl<'a> Ims<'a> {
     }
 
     /// Answers the modem and follows registration until something fails.
-    async fn serve(&mut self, report: &impl Fn(Registration)) -> Result<(), String> {
-        let result = self.serve_loop(report).await;
+    async fn serve(
+        &mut self,
+        report: &impl Fn(Registration),
+        attempt_pause: &mut Duration,
+        reconnect_step: &mut usize,
+    ) -> Result<ServeOutcome, String> {
+        let result = self.serve_loop(report, attempt_pause, reconnect_step).await;
         self.stop_all_bearers().await;
         result
     }
 
-    async fn serve_loop(&mut self, report: &impl Fn(Registration)) -> Result<(), String> {
+    async fn serve_loop(
+        &mut self,
+        report: &impl Fn(Registration),
+        attempt_pause: &mut Duration,
+        reconnect_step: &mut usize,
+    ) -> Result<ServeOutcome, String> {
         let mut dcm_buf = vec![0u8; 65536];
         let mut udp_buf = vec![0u8; 4096];
-        let mut attempt = Attempt::start();
+        let mut attempt = Attempt::start_with_pause(*attempt_pause);
+        let mut reconnect = ReconnectWatch::new(*reconnect_step);
         match self
             .imsa
             .call(Message::request(IMSA_GET_REGISTRATION_STATUS), TIMEOUT)
@@ -1143,15 +1282,16 @@ impl<'a> Ims<'a> {
             Ok(reply) => {
                 let info = parse_registration_status(&reply);
                 log(format!("IMSA initial: {}", info.summary()));
-                if let Some(up) = info.is_registered()
-                    && let Some(r) = attempt.registered(up)
-                {
-                    report(r);
+                if let Some(up) = info.is_registered() {
+                    if let Some(r) = attempt.registered(up) {
+                        report(r);
+                    }
+                    reconnect.on_registered(up, self.bearers.is_empty(), Instant::now());
                 }
             }
             Err(e) => log(format!("IMSA initial status query failed: {e}")),
         }
-        loop {
+        let result = 'serve: loop {
             let turn = {
                 let dcm = async {
                     self.dcm
@@ -1181,7 +1321,10 @@ impl<'a> Ims<'a> {
                         .map(Turn::Nas)
                         .map_err(|e| format!("NAS: {e}"))
                 };
-                let wake = next_wake(attempt.wake(), self.hello_fallback_at);
+                let wake = next_wake(
+                    next_wake(attempt.wake(), self.hello_fallback_at),
+                    reconnect.wake(),
+                );
                 let time = async {
                     match wake {
                         Some(at) => Timer::at(at).await,
@@ -1212,11 +1355,15 @@ impl<'a> Ims<'a> {
                     }
                     Poll::Pending
                 });
-                future::or(
+                let outcome = future::or(
                     future::or(future::or(dcm, udp), future::or(imsa, nas)),
                     future::or(bearer, time),
                 )
-                .await?
+                .await;
+                match outcome {
+                    Ok(t) => t,
+                    Err(e) => break Err(e),
+                }
             };
             match turn {
                 Turn::Dcm(n, from) => {
@@ -1227,7 +1374,14 @@ impl<'a> Ims<'a> {
                         && msg.kind == Kind::Request
                     {
                         self.modem = Some(from);
-                        self.on_request(msg, from).await?;
+                        if let Err(e) = self.on_request(msg, from).await {
+                            break Err(e);
+                        }
+                        reconnect.on_bearers_changed(
+                            attempt.registered,
+                            self.bearers.is_empty(),
+                            Instant::now(),
+                        );
                     }
                 }
                 Turn::Udp(n) => {
@@ -1235,7 +1389,9 @@ impl<'a> Ims<'a> {
                         .get(4..8)
                         .map(|k| u32::from_le_bytes(k.try_into().unwrap()));
                     if kind == Some(HELLO_REPLY) {
-                        self.send_properties().await?;
+                        if let Err(e) = self.send_properties().await {
+                            break Err(e);
+                        }
                     } else {
                         log(format!("handshake UDP kind={kind:?} ({n} bytes)"));
                     }
@@ -1244,10 +1400,11 @@ impl<'a> Ims<'a> {
                     IMSA_REGISTRATION_CHANGED => {
                         let info = parse_registration_changed(&msg);
                         log(format!("IMSA reg ind: {}", info.summary()));
-                        if let Some(up) = info.is_registered()
-                            && let Some(r) = attempt.registered(up)
-                        {
-                            report(r);
+                        if let Some(up) = info.is_registered() {
+                            if let Some(r) = attempt.registered(up) {
+                                report(r);
+                            }
+                            reconnect.on_registered(up, self.bearers.is_empty(), Instant::now());
                         }
                     }
                     IMSA_SERVICES_CHANGED => {
@@ -1279,6 +1436,7 @@ impl<'a> Ims<'a> {
                         && let Some(r) =
                             attempt.give_up(Instant::now(), "the network refused packet service")
                     {
+                        reconnect.disarm();
                         report(r);
                     }
                 }
@@ -1288,11 +1446,29 @@ impl<'a> Ims<'a> {
                         self.hello_fallback_at = None;
                         if !self.properties_sent && self.handshake.is_some() {
                             log("no HELLO_REPLY in 1.5s, sending properties fallback");
-                            self.send_properties().await?;
+                            if let Err(e) = self.send_properties().await {
+                                break Err(e);
+                            }
                         }
                     }
-                    if let Some(r) = attempt.timer(now) {
-                        report(r);
+                    if let Some(action) = attempt.timer_action(now) {
+                        match action {
+                            TimerAction::Report(r) => {
+                                if r == Registration::Off {
+                                    reconnect.disarm();
+                                }
+                                report(r);
+                            }
+                            TimerAction::Reconnect => {
+                                break Ok(ServeOutcome::Reconnect("trying again".to_owned()));
+                            }
+                        }
+                    }
+                    if let Some(delay) = reconnect.poll_timer(now) {
+                        break Ok(ServeOutcome::Reconnect(format!(
+                            "registration lost with no IMS bearer for {} s",
+                            delay.as_secs()
+                        )));
                     }
                 }
                 Turn::Bearer(token, msg) => {
@@ -1316,12 +1492,22 @@ impl<'a> Ims<'a> {
                             b.handle
                         ));
                         for leased in all_leases(&b.token, &b.aliases) {
-                            self.indicate(&leased, None).await?;
+                            if let Err(e) = self.indicate(&leased, None).await {
+                                break 'serve Err(e);
+                            }
                         }
+                        reconnect.on_bearers_changed(
+                            attempt.registered,
+                            self.bearers.is_empty(),
+                            Instant::now(),
+                        );
                     }
                 }
             }
-        }
+        };
+        *attempt_pause = attempt.pause;
+        *reconnect_step = reconnect.step;
+        result
     }
 
     async fn reply(&self, msg: Message, to: Addr) -> Result<(), String> {
@@ -1473,6 +1659,7 @@ impl<'a> Ims<'a> {
         let mut refused = Vec::new();
         let mut profile_queried = false;
         let mut discovered_profile = None;
+        let mut saw_236 = false;
         for family in [IPV6, IPV4] {
             let wds = wds_on(
                 self.endpoint,
@@ -1513,40 +1700,9 @@ impl<'a> Ims<'a> {
                         "IMS bearer mux={mux} IPv{family} refused (mode={mode}): {e}, {why}"
                     ));
                     if call_already_present(&reply) {
-                        let candidates: Vec<usize> = self
-                            .bearers
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, b)| b.family == family)
-                            .map(|(i, _)| i)
-                            .collect();
-                        let mut shared = None;
-                        for idx in candidates {
-                            let queried = bearer_address(
-                                &self.bearers[idx].wds,
-                                self.bearers[idx].family,
-                            )
-                            .await;
-                            if let Ok(address) = queried
-                                && still_active_address(self.bearers[idx].address, address)
-                            {
-                                shared = Some((idx, address));
-                                break;
-                            }
-                        }
-                        if let Some((idx, address)) = shared {
-                            let old = &mut self.bearers[idx];
-                            add_lease(&old.token, &mut old.aliases, &token);
-                            log(format!(
-                                "IMS bearer sharing live call on verbose internal 236 (mux={} handle={:#x} req_id={} leases={})",
-                                old.mux,
-                                old.handle,
-                                format_hex_compact(&token),
-                                1 + old.aliases.len()
-                            ));
-                            // Never stop any handle here: both the failed new
-                            // start (no session handle) and the owner stay up.
-                            return Ok((old.handle, old.mux, address, "shared".to_owned(), true));
+                        saw_236 = true;
+                        if let Some(shared) = self.try_share_bearer(&token, Some(family)).await {
+                            return Ok(shared);
                         }
                     }
                     refused.push(format!("IPv{family} ({mode}): {e}, {why}"));
@@ -1578,7 +1734,61 @@ impl<'a> Ims<'a> {
                 }
             }
         }
+        if saw_236 {
+            if let Some(shared) = self.try_share_bearer(&token, None).await {
+                return Ok(shared);
+            }
+            log(format!(
+                "IMS bearer internal 236 had no matching live bearer to share (active={})",
+                self.bearers.len()
+            ));
+        }
         Err(refused.join("; "))
+    }
+
+    async fn try_share_bearer(
+        &mut self,
+        token: &[u8],
+        wanted_family: Option<u8>,
+    ) -> Option<(u32, u8, IpAddr, String, bool)> {
+        let families: Vec<u8> = self.bearers.iter().map(|b| b.family).collect();
+        let candidates = share_candidate_indices(&families, wanted_family);
+        let mut shared = None;
+        for idx in candidates {
+            let b = &self.bearers[idx];
+            match bearer_address(&b.wds, b.family).await {
+                Ok(address) if still_active_address(b.address, address) => {
+                    shared = Some((idx, address));
+                    break;
+                }
+                Ok(address) => {
+                    log(format!(
+                        "IMS bearer mux={} IPv{} not shareable on internal 236: address changed ({} -> {})",
+                        b.mux, b.family, b.address, address
+                    ));
+                }
+                Err(e) => {
+                    log(format!(
+                        "IMS bearer mux={} IPv{} not shareable on internal 236: query failed ({e})",
+                        b.mux, b.family
+                    ));
+                }
+            }
+        }
+        let (idx, address) = shared?;
+        let old = &mut self.bearers[idx];
+        add_lease(&old.token, &mut old.aliases, token);
+        log(format!(
+            "IMS bearer sharing live call on verbose internal 236 (mux={} handle={:#x} family=IPv{} req_id={} leases={})",
+            old.mux,
+            old.handle,
+            old.family,
+            format_hex_compact(token),
+            1 + old.aliases.len()
+        ));
+        // Never stop any handle here: both the failed new start (no session
+        // handle) and the owner stay up.
+        Some((old.handle, old.mux, address, "shared".to_owned(), true))
     }
 
     /// A repeat of an activation for a bearer that is still live: the same
@@ -1662,18 +1872,98 @@ mod tests {
     fn attempts_end_and_come_back() {
         let mut a = Attempt::start();
         let start = a.wake().unwrap();
-        assert_eq!(a.timer(start - Duration::from_secs(1)), None);
-        assert_eq!(a.timer(start), Some(Registration::Off));
+        assert_eq!(a.timer_action(start - Duration::from_secs(1)), None);
+        assert_eq!(
+            a.timer_action(start),
+            Some(TimerAction::Report(Registration::Off))
+        );
         let retry = a.wake().unwrap();
         assert_eq!(retry - start, FIRST_PAUSE);
         assert_eq!(a.give_up(retry, "again"), None);
-        assert_eq!(a.timer(retry), Some(Registration::Registering));
+        assert_eq!(a.timer_action(retry), Some(TimerAction::Reconnect));
         assert_eq!(a.registered(true), Some(Registration::Registered));
         assert_eq!(a.registered(true), None);
         assert_eq!(a.wake(), None);
         assert_eq!(a.pause, FIRST_PAUSE);
         assert_eq!(a.registered(false), Some(Registration::Registering));
         assert!(a.wake().is_some());
+    }
+
+    #[test]
+    fn reconnect_watch_rebuilds_after_loss_with_backoff_and_cancels_on_recovery() {
+        let t0 = Instant::now();
+        let mut w = ReconnectWatch::new(0);
+        // Cold start without ever being registered or having a bearer does not arm.
+        w.on_registered(false, true, t0);
+        assert_eq!(w.wake(), None);
+        assert_eq!(w.poll_timer(t0 + Duration::from_secs(300)), None);
+
+        // Once registered, losing registration while a bearer is still live waits.
+        w.on_registered(true, false, t0);
+        w.on_registered(false, false, t0 + Duration::from_secs(1));
+        assert_eq!(w.wake(), None);
+
+        // Dropping the last bearer arms the 20 s reconnect timer.
+        let drop_at = t0 + Duration::from_secs(2);
+        w.on_bearers_changed(false, true, drop_at);
+        assert_eq!(w.wake(), Some(drop_at + Duration::from_secs(20)));
+        assert_eq!(w.poll_timer(drop_at + Duration::from_secs(19)), None);
+
+        // A new bearer arriving before the deadline cancels the timer.
+        w.on_bearers_changed(false, false, drop_at + Duration::from_secs(10));
+        assert_eq!(w.wake(), None);
+
+        // Dropping again backs off 20 s -> 60 s -> 180 s (capped at 180 s).
+        let d1 = t0 + Duration::from_secs(30);
+        w.on_bearers_changed(false, true, d1);
+        assert_eq!(w.poll_timer(d1 + Duration::from_secs(20)), Some(Duration::from_secs(20)));
+        assert_eq!(w.step, 1);
+
+        let mut w2 = ReconnectWatch::new(w.step);
+        w2.mark_active();
+        let d2 = t0 + Duration::from_secs(60);
+        w2.on_bearers_changed(false, true, d2);
+        assert_eq!(w2.poll_timer(d2 + Duration::from_secs(59)), None);
+        assert_eq!(w2.poll_timer(d2 + Duration::from_secs(60)), Some(Duration::from_secs(60)));
+        assert_eq!(w2.step, 2);
+
+        let mut w3 = ReconnectWatch::new(w2.step);
+        w3.mark_active();
+        let d3 = t0 + Duration::from_secs(150);
+        w3.on_bearers_changed(false, true, d3);
+        assert_eq!(w3.poll_timer(d3 + Duration::from_secs(180)), Some(Duration::from_secs(180)));
+        assert_eq!(w3.step, 2);
+
+        // Successful registration resets backoff back to 20 s.
+        w3.on_registered(true, false, d3 + Duration::from_secs(181));
+        assert_eq!(w3.step, 0);
+        assert_eq!(w3.wake(), None);
+    }
+
+    #[test]
+    fn reconnect_watch_arms_in_reverse_drop_then_deregister_order_and_disarms() {
+        let t0 = Instant::now();
+        let mut w = ReconnectWatch::new(0);
+        w.mark_active();
+        // Bearer drops while still registered -> does not arm yet.
+        w.on_bearers_changed(true, true, t0);
+        assert_eq!(w.wake(), None);
+        // Deregistration follows -> arms immediately.
+        w.on_registered(false, true, t0 + Duration::from_secs(1));
+        assert_eq!(w.wake(), Some(t0 + Duration::from_secs(21)));
+        // Disarm (e.g. PS_REFUSED / give_up) clears the pending reconnect.
+        w.disarm();
+        assert_eq!(w.wake(), None);
+    }
+
+    #[test]
+    fn share_candidates_prefer_same_family_then_cross_family_fallback() {
+        let families = [IPV4, IPV6, IPV4];
+        assert_eq!(share_candidate_indices(&families, Some(IPV4)), vec![0, 2]);
+        assert_eq!(share_candidate_indices(&families, Some(IPV6)), vec![1]);
+        assert_eq!(share_candidate_indices(&families, None), vec![0, 1, 2]);
+        assert_eq!(share_candidate_indices(&[IPV4], Some(IPV6)), Vec::<usize>::new());
+        assert_eq!(share_candidate_indices(&[IPV4], None), vec![0]);
     }
 
     #[test]
