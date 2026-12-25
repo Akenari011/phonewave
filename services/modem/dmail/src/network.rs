@@ -20,6 +20,11 @@ pub const SIGNAL_INFO: u16 = 0x4f;
 const CONFIG_SIGNAL_INFO: u16 = 0x50;
 pub const SIGNAL_INFO_IND: u16 = 0x51;
 pub const NETWORK_REJECT: u16 = 0x68;
+/// QMI NAS Get ARFCN List (0x00D2): TLV 0x1C is the serving NR5G ARFCN
+/// list, a u8 count followed by count little-endian u32 values.
+pub const GET_ARFCN_LIST: u16 = 0x00d2;
+/// QMI NAS Get RF Band Info (0x0031): active carriers with their bandwidth.
+pub const GET_RF_BAND_INFO: u16 = 0x31;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 const RADIO_GSM: u8 = 4;
@@ -327,6 +332,215 @@ pub async fn shown_network(nas: &Client, s: &Serving) -> Result<Shown, Error> {
 /// The network type to show: LTE on a cell that offers an NR5G leg is 5G.
 pub async fn shown_technology(nas: &Client, s: &Serving) -> Result<Technology, Error> {
     Ok(shown_network(nas, s).await?.technology)
+}
+
+/// One active carrier from a Get RF Band Info (0x0031) reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RfBand {
+    pub radio: u8,
+    pub channel: u32,
+    /// TLV 0x12 QmiNasDLBandwidth enum, e.g. 17 = NR 100 MHz.
+    pub bandwidth: Option<u32>,
+}
+
+/// Downlink bandwidth in MHz for a QmiNasDLBandwidth enum value.
+fn dl_bandwidth_mhz(bw: u32) -> Option<f32> {
+    Some(match bw {
+        0 => 1.4,
+        1 => 3.0,
+        2 => 5.0,
+        3 => 10.0,
+        4 => 15.0,
+        5 => 20.0,
+        6 => 5.0,
+        7 => 10.0,
+        8 => 15.0,
+        9 => 20.0,
+        10 => 25.0,
+        11 => 30.0,
+        12 => 40.0,
+        13 => 50.0,
+        14 => 60.0,
+        15 => 80.0,
+        16 => 90.0,
+        17 => 100.0,
+        18 => 200.0,
+        19 => 400.0,
+        20 => 0.2,
+        21 => 1.6,
+        22 => 5.0,
+        23 => 10.0,
+        24 => 70.0,
+        _ => return None,
+    })
+}
+
+fn assign_bandwidths(entries: &mut [RfBand], bw_list: &[(u8, u32)]) {
+    let exact_order = bw_list.len() == entries.len()
+        && bw_list
+            .iter()
+            .zip(entries.iter())
+            .all(|((r, _), e)| *r == e.radio);
+    if exact_order {
+        for (entry, (_, bw)) in entries.iter_mut().zip(bw_list.iter()) {
+            entry.bandwidth = Some(*bw);
+        }
+        return;
+    }
+    let mut used = vec![false; bw_list.len()];
+    for entry in entries.iter_mut() {
+        if let Some((idx, (_, bw))) = bw_list
+            .iter()
+            .enumerate()
+            .find(|(i, (r, _))| !used[*i] && *r == entry.radio)
+        {
+            used[idx] = true;
+            entry.bandwidth = Some(*bw);
+        }
+    }
+}
+
+/// The active carriers of a Get RF Band Info (0x0031) reply. TLV 0x11 is the
+/// extended list (radio u8, band u16, channel u32), 0x01 the short list
+/// (radio u8, band u16, channel u16); TLV 0x12 is the matching bandwidth
+/// list (radio u8, QmiNasDLBandwidth u32) in the same order.
+pub fn parse_rf_band_info(msg: &Message) -> Vec<RfBand> {
+    let mut bw_list: Vec<(u8, u32)> = Vec::new();
+    if let Some(bwl) = msg.tlv(0x12) {
+        if !bwl.is_empty() {
+            let count = bwl[0] as usize;
+            if bwl.len() >= 1 + count * 5 {
+                for i in 0..count {
+                    let off = 1 + i * 5;
+                    bw_list.push((
+                        bwl[off],
+                        u32::from_le_bytes([
+                            bwl[off + 1],
+                            bwl[off + 2],
+                            bwl[off + 3],
+                            bwl[off + 4],
+                        ]),
+                    ));
+                }
+            }
+        }
+    }
+    let mut entries: Vec<RfBand> = Vec::new();
+    if let Some(ext) = msg.tlv(0x11) {
+        if !ext.is_empty() {
+            let count = ext[0] as usize;
+            if ext.len() >= 1 + count * 7 {
+                for i in 0..count {
+                    let off = 1 + i * 7;
+                    entries.push(RfBand {
+                        radio: ext[off],
+                        channel: u32::from_le_bytes([
+                            ext[off + 3],
+                            ext[off + 4],
+                            ext[off + 5],
+                            ext[off + 6],
+                        ]),
+                        bandwidth: None,
+                    });
+                }
+            }
+        }
+    } else if let Some(list) = msg.tlv(0x01) {
+        if !list.is_empty() {
+            let count = list[0] as usize;
+            if list.len() >= 1 + count * 5 {
+                for i in 0..count {
+                    let off = 1 + i * 5;
+                    entries.push(RfBand {
+                        radio: list[off],
+                        channel: u16::from_le_bytes([list[off + 3], list[off + 4]]) as u32,
+                        bandwidth: None,
+                    });
+                }
+            }
+        }
+    }
+    assign_bandwidths(&mut entries, &bw_list);
+    entries
+}
+
+/// Parses Get ARFCN List (0x00D2) TLV 0x1C: a u8 count then count
+/// little-endian u32 serving NR5G ARFCNs. Missing or truncated is empty.
+pub fn parse_nr_serving_arfcn(msg: &Message) -> Vec<u32> {
+    let Some(list) = msg.tlv(0x1c) else {
+        return Vec::new();
+    };
+    let Some(&count) = list.first() else {
+        return Vec::new();
+    };
+    let count = count as usize;
+    if list.len() < 1 + count * 4 {
+        return Vec::new();
+    }
+    (0..count)
+        .map(|i| {
+            let off = 1 + i * 4;
+            u32::from_le_bytes([list[off], list[off + 1], list[off + 2], list[off + 3]])
+        })
+        .collect()
+}
+
+/// High-bandwidth TDD NR bands for the 2-carrier 5G-A gate: n78
+/// (620000..=653333), n41 (499200..=537999), n79 (693334..=733333).
+pub fn nr_arfcn_high_band_tdd(arfcn: u32) -> bool {
+    (620_000..=653_333).contains(&arfcn)
+        || (499_200..=537_999).contains(&arfcn)
+        || (693_334..=733_333).contains(&arfcn)
+}
+
+/// The 2-carrier 5G-A gate. True only when the Get RF Band Info (0x0031) NR
+/// bandwidth total is >= 140 MHz; or when it reports only the primary NR
+/// carrier at >= 100 MHz and both serving NR-ARFCNs are in a high-bandwidth
+/// TDD band. Ordinary 2CC (FDD n1+n28, n78 100 + n1 20, ...) stays 5g.
+pub fn is_5ga_2cc(serving: &[u32], bands: &[RfBand]) -> bool {
+    let nr: Vec<&RfBand> = bands.iter().filter(|b| b.radio == RADIO_5GNR).collect();
+    let total: f32 = nr
+        .iter()
+        .filter_map(|b| b.bandwidth.and_then(dl_bandwidth_mhz))
+        .sum();
+    if total >= 140.0 {
+        return true;
+    }
+    nr.len() == 1
+        && nr[0]
+            .bandwidth
+            .and_then(dl_bandwidth_mhz)
+            .is_some_and(|bw| bw >= 100.0)
+        && serving.iter().all(|&a| nr_arfcn_high_band_tdd(a))
+}
+
+/// Whether the serving NR5G ARFCNs and Get RF Band Info (0x0031) qualify as
+/// 5G-A: three or more carriers always, exactly two only through the
+/// high-bandwidth gate, anything else no.
+pub fn is_5ga_from(serving: &[u32], bands: &[RfBand]) -> bool {
+    serving.len() >= 3 || (serving.len() == 2 && is_5ga_2cc(serving, bands))
+}
+
+/// Whether this registered 5g network qualifies as 5G-A. Read-only: Get
+/// ARFCN List (0x00D2) TLV 0x1C for the serving NR5G ARFCNs, and for exactly
+/// two carriers Get RF Band Info (0x0031) for the bandwidth gate. Any error
+/// reads as false (plain 5G).
+pub async fn is_5ga_active(nas: &Client) -> bool {
+    let reply = match nas.call(Message::request(GET_ARFCN_LIST), TIMEOUT).await {
+        Ok(reply) => reply,
+        Err(_) => return false,
+    };
+    let serving = parse_nr_serving_arfcn(&reply);
+    if serving.len() >= 3 {
+        return true;
+    }
+    if serving.len() != 2 {
+        return false;
+    }
+    match nas.call(Message::request(GET_RF_BAND_INFO), TIMEOUT).await {
+        Ok(reply) => is_5ga_2cc(&serving, &parse_rf_band_info(&reply)),
+        Err(_) => false,
+    }
 }
 
 /// The network line for the journal: state, shown type, packet service, and
@@ -977,5 +1191,69 @@ mod tests {
         assert_eq!(p.tlv(0x01), Some(&[0u8][..]));
         assert_eq!(s.id, 0x45);
         assert_eq!(s.tlv(0x01), Some(&[1u8][..]));
+    }
+
+    fn nr_arfcn_reply(arfcns: &[u32]) -> Message {
+        let mut list = vec![arfcns.len() as u8];
+        for a in arfcns {
+            list.extend_from_slice(&a.to_le_bytes());
+        }
+        Message::request(GET_ARFCN_LIST).with(0x1c, list)
+    }
+
+    fn rf_band_reply(bands: &[(u32, u32)]) -> Message {
+        let mut ext = vec![bands.len() as u8];
+        let mut bwl = vec![bands.len() as u8];
+        for &(arfcn, bw) in bands {
+            ext.push(RADIO_5GNR);
+            ext.extend_from_slice(&0u16.to_le_bytes());
+            ext.extend_from_slice(&arfcn.to_le_bytes());
+            bwl.push(RADIO_5GNR);
+            bwl.extend_from_slice(&bw.to_le_bytes());
+        }
+        Message::request(GET_RF_BAND_INFO)
+            .with(0x11, ext)
+            .with(0x12, bwl)
+    }
+
+    fn is5ga(arfcns: &[u32], bands: &[(u32, u32)]) -> bool {
+        is_5ga_from(arfcns, &parse_rf_band_info(&rf_band_reply(bands)))
+    }
+
+    #[test]
+    fn is_5ga_active_rules_for_1cc_2cc_and_3cc() {
+        assert_eq!(GET_ARFCN_LIST, 0x00d2);
+        assert_eq!(GET_RF_BAND_INFO, 0x31);
+        assert_eq!(
+            parse_nr_serving_arfcn(&nr_arfcn_reply(&[633984])),
+            vec![633984]
+        );
+        assert!(parse_nr_serving_arfcn(&Message::request(GET_ARFCN_LIST)).is_empty());
+        assert!(
+            parse_nr_serving_arfcn(&Message::request(GET_ARFCN_LIST).with(0x1c, [2u8, 1, 2, 3]))
+                .is_empty()
+        );
+
+        // 1CC never 5G-A, whatever its bandwidth.
+        assert!(!is5ga(&[633984], &[(633984, 17)]));
+
+        // Ordinary 2CC: FDD n1+n28, and n78 100 MHz + n1 20 MHz: not 5G-A.
+        assert!(!is5ga(&[422000, 155570], &[(422000, 9), (155570, 9)]));
+        assert!(!is5ga(&[633984, 422000], &[(633984, 17), (422000, 9)]));
+
+        // Two n78 carriers at 100 MHz each: total 200 MHz -> 5G-A.
+        assert!(is5ga(&[633984, 627264], &[(633984, 17), (627264, 17)]));
+        // 0x0031 may report only the primary carrier: 100 MHz + both ARFCNs
+        // in a high-bandwidth TDD band also qualifies.
+        assert!(is5ga(&[633984, 627264], &[(633984, 17)]));
+        // ...but only when both ARFCNs are in n78/n41/n79.
+        assert!(!is5ga(&[633984, 422000], &[(633984, 17)]));
+        assert!(!is5ga(&[633984, 155570], &[(633984, 17)]));
+        // High-band TDD carriers at low bandwidth are still plain 5G.
+        assert!(!is5ga(&[633984, 627264], &[(633984, 9), (627264, 9)]));
+
+        // 3CC or more is 5G-A without a bandwidth query.
+        assert!(is_5ga_from(&[633984, 627264, 633984], &[]));
+        assert!(is_5ga_from(&[633984, 627264, 633984, 627264], &[]));
     }
 }

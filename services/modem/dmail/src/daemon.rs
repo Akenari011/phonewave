@@ -1290,6 +1290,24 @@ fn radio_changed(technology: &str, published: &str) -> bool {
     technology != published
 }
 
+/// The technology to publish for a registered slot: a 5g network whose NR
+/// carrier aggregation qualifies as 5G-A (network::is_5ga_active) shows as
+/// "5ga", the way HyperOS reports 5G-A.
+async fn reported_technology(
+    nas: &Client,
+    s: &network::Serving,
+    shown: network::Shown,
+) -> &'static str {
+    if s.registered()
+        && shown.technology == network::Technology::G5
+        && network::is_5ga_active(nas).await
+    {
+        "5ga"
+    } else {
+        shown.technology.as_str()
+    }
+}
+
 impl Life {
     /// Opens provisioning sessions for all present SIMs so dual-SIM standby
     /// keeps both cards alive simultaneously. Never deactivates an active
@@ -1618,7 +1636,7 @@ impl Life {
                         network::shown_from(&s, None)
                     }
                 };
-                let technology = shown.technology.as_str();
+                let technology = reported_technology(&self.m.nas, &s, shown).await;
                 let was = (
                     self.primary_net.state.clone(),
                     self.primary_net.technology.clone(),
@@ -1705,7 +1723,7 @@ impl Life {
                         network::shown_from(&s, None)
                     }
                 };
-                let technology = shown.technology.as_str();
+                let technology = reported_technology(&nas, &s, shown).await;
                 let (radio_changed, was) = {
                     let sec = self.secondary.as_ref().unwrap();
                     (
