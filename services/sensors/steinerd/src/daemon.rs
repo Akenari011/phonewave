@@ -181,6 +181,11 @@ fn sources(kind: Kind) -> &'static [Source] {
 /// the colour temperature, then come the raw and scaled channels.
 const WISE_RGB_LUX: usize = 9;
 
+/// The inner screen's ambient light sensor sits under the OLED panel and sees
+/// the panel's own light: subtract this leakage floor from its readings before
+/// fusing them with the cover screen's back light sensor.
+const FRONT_OLED_LEAKAGE_FLOOR_LUX: f32 = 60.0;
+
 const NS: u64 = 1_000_000_000;
 /// The heading is published at most 20 times a second, from a rotation
 /// vector that comes 100 times.
@@ -329,6 +334,11 @@ struct State {
     fired: Vec<Signal>,
     /// Smoothing and debounce for the raw TCS3720 light channel.
     raw_light: RawLightFilter,
+    /// The latest valid lux from the cover screen's back light sensor.
+    last_back_lux: Option<f32>,
+    /// The latest valid lux from the inner screen's under-display ambient
+    /// light sensor, before the OLED leakage floor is subtracted.
+    last_front_lux: Option<f32>,
     /// Candidate UIDs still to probe for the rear light sensor.
     back_light_scan: VecDeque<Uid>,
     /// The single candidate with an attributes request in flight.
@@ -768,6 +778,8 @@ impl State {
         self.back_light_scanning = None;
         self.back_light_requested = false;
         self.raw_light.reset();
+        self.last_back_lux = None;
+        self.last_front_lux = None;
         self.step_count = None;
         self.fusion = None;
         self.fusion_at = None;
@@ -864,7 +876,13 @@ impl State {
             // the last one's reading.
             match source {
                 Source::Proximity if !sensor.on => self.props.near = false,
-                Source::BackLightStrm | Source::AmbientLightRaw if !sensor.on => {
+                Source::BackLightStrm if !sensor.on => {
+                    self.last_back_lux = None;
+                    self.props.light = -1.0;
+                    self.raw_light.reset();
+                }
+                Source::AmbientLightRaw if !sensor.on => {
+                    self.last_front_lux = None;
                     self.props.light = -1.0;
                     self.raw_light.reset();
                 }
@@ -1139,32 +1157,24 @@ impl State {
                 None => return,
             },
             (Source::AmbientLightRaw, msg::MEASUREMENT) => {
-                let Some(clear) = floats().first().copied() else {
+                let values = floats();
+                let Some(front_lux) = front_light_lux(&values) else {
                     return;
                 };
-                let Some(lux) = self.raw_light.feed(clear, ssc_ns(e.timestamp)) else {
+                self.last_front_lux = Some(front_lux);
+                let Some(lux) = self.feed_fused_light(ssc_ns(e.timestamp)) else {
                     return;
                 };
                 Reading::Lux(lux)
             }
             (Source::BackLightStrm, msg::MEASUREMENT) => {
                 let values = floats();
-                let lux = if let Some(&[c, r, g, b]) = values.get(4..8) {
-                    let Some(lux) = back_tcs3720_crgb_to_lux(c, r, g, b) else {
-                        return;
-                    };
-                    let Some(lux) = self.raw_light.feed_lux(lux, ssc_ns(e.timestamp)) else {
-                        return;
-                    };
-                    lux
-                } else {
-                    let Some(clear) = values.get(4).copied() else {
-                        return;
-                    };
-                    let Some(lux) = self.raw_light.feed(clear, ssc_ns(e.timestamp)) else {
-                        return;
-                    };
-                    lux
+                let Some(back_lux) = back_light_lux(&values) else {
+                    return;
+                };
+                self.last_back_lux = Some(back_lux);
+                let Some(lux) = self.feed_fused_light(ssc_ns(e.timestamp)) else {
+                    return;
                 };
                 Reading::Lux(lux)
             }
@@ -1292,6 +1302,22 @@ impl State {
         }
     }
 
+    /// Records the larger of the two screen light sensors' latest readings
+    /// (the front one net of its OLED leakage floor) and feeds it to the shared
+    /// smoothing filter. Returns the filtered value to publish, if any.
+    fn feed_fused_light(&mut self, ns: u64) -> Option<f32> {
+        let last_front_effective = self
+            .last_front_lux
+            .map(|lux| (lux - FRONT_OLED_LEAKAGE_FLOOR_LUX).max(0.0));
+        let fused_lux = match (self.last_back_lux, last_front_effective) {
+            (Some(b), Some(f)) => b.max(f),
+            (Some(b), None) => b,
+            (None, Some(f)) => f,
+            (None, None) => return None,
+        };
+        self.raw_light.feed_lux(fused_lux, ns)
+    }
+
     /// Whether the phone has each sensor, from its first source, or for
     /// light from its stand-in.
     fn refresh_has(&mut self) {
@@ -1349,14 +1375,22 @@ impl State {
             .is_some_and(|s| s.available)
     }
 
-    /// Back light wins over Xiaomi's raw sensor; raw stands in for Xiaomi's
-    /// broken ambient_light; otherwise only Light runs.
+    fn has_front_light(&self) -> bool {
+        self.sensors
+            .get(&Source::AmbientLightRaw)
+            .is_some_and(|s| s.available)
+    }
+
+    /// With a back light, the raw sensor runs beside it as the inner screen's
+    /// front light; without one, raw stands in for Xiaomi's broken
+    /// ambient_light; otherwise only Light runs.
     fn light_blocked(&self, source: Source) -> bool {
         match source {
             Source::BackLightStrm => !self.has_back_light(),
-            Source::Light | Source::AmbientLightRaw if self.has_back_light() => true,
-            Source::Light => self.prefer_raw_light(),
-            Source::AmbientLightRaw => !self.prefer_raw_light(),
+            Source::Light => self.has_back_light() || self.prefer_raw_light(),
+            Source::AmbientLightRaw => {
+                !(self.has_back_light() && self.has_front_light()) && !self.prefer_raw_light()
+            }
             _ => false,
         }
     }
@@ -1413,6 +1447,33 @@ fn back_tcs3720_crgb_to_lux(c: f32, r: f32, g: f32, b: f32) -> Option<f32> {
     Some(lux.max(0.0))
 }
 
+/// The cover screen's back light reading: `floats[4..8]` as [C, R, G, B] with
+/// the TCS3720 formula, or the Clear channel at index 4 at a quarter.
+fn back_light_lux(values: &[f32]) -> Option<f32> {
+    if let Some(&[c, r, g, b]) = values.get(4..8) {
+        return back_tcs3720_crgb_to_lux(c, r, g, b);
+    }
+    let clear = *values.get(4)?;
+    let lux = clear * 0.25;
+    (lux.is_finite() && lux >= 0.0).then_some(lux)
+}
+
+/// The inner screen's under-display ambient light reading: with at least eight
+/// values the four colour channels at `floats[4..8]` use the same TCS3720
+/// formula as the back sensor; otherwise Clear (index 0) at a quarter. It
+/// still carries the OLED's own leakage, subtracted at fusion.
+fn front_light_lux(values: &[f32]) -> Option<f32> {
+    if values.len() >= 8
+        && let Some(&[c, r, g, b]) = values.get(4..8)
+        && let Some(lux) = back_tcs3720_crgb_to_lux(c, r, g, b)
+    {
+        return Some(lux);
+    }
+    let clear = *values.first()?;
+    let lux = clear * 0.25;
+    (lux.is_finite() && lux >= 0.0).then_some(lux)
+}
+
 /// Smooths a TCS3720 light reading and publishes only on a noticeable change
 /// after a cooldown, so 5-10 Hz noise does not flicker the backlight.
 ///
@@ -1435,6 +1496,7 @@ impl RawLightFilter {
     }
 
     /// Feeds the raw Clear channel, whose lux is a quarter of its count.
+    #[cfg(test)]
     fn feed(&mut self, clear: f32, ns: u64) -> Option<f32> {
         self.feed_lux(clear * 0.25, ns)
     }
@@ -1833,7 +1895,7 @@ mod tests {
         // Raw fallback first.
         assert!(state.light_blocked(Source::Light));
         assert!(!state.light_blocked(Source::AmbientLightRaw));
-        // Back light available: only BackLightStrm unblocked.
+        // Back light available and the raw front light available: both run.
         state.sensors.insert(
             Source::BackLightStrm,
             Sensor {
@@ -1844,7 +1906,11 @@ mod tests {
         );
         assert!(!state.light_blocked(Source::BackLightStrm));
         assert!(state.light_blocked(Source::Light));
+        assert!(!state.light_blocked(Source::AmbientLightRaw));
+        // Without the front light only the back light runs.
+        state.sensors.get_mut(&Source::AmbientLightRaw).unwrap().available = false;
         assert!(state.light_blocked(Source::AmbientLightRaw));
+        state.sensors.get_mut(&Source::AmbientLightRaw).unwrap().available = true;
         // Unavailable back light falls back to raw again.
         state.sensors.get_mut(&Source::BackLightStrm).unwrap().available = false;
         assert!(state.light_blocked(Source::BackLightStrm));
@@ -1868,10 +1934,90 @@ mod tests {
         state.back_light_scan.push_back(Uid { low: 9, high: 0 });
         state.back_light_scanning = Some(Uid { low: 9, high: 0 });
         state.back_light_requested = true;
+        state.last_back_lux = Some(1.0);
+        state.last_front_lux = Some(2.0);
         state.lost();
         assert!(state.back_light_scan.is_empty());
         assert_eq!(state.back_light_scanning, None);
         assert!(!state.back_light_requested);
+        assert_eq!(state.last_back_lux, None);
+        assert_eq!(state.last_front_lux, None);
         assert!(state.sensors.is_empty());
+    }
+
+    #[test]
+    fn front_light_brightens_when_back_is_covered() {
+        use super::{FRONT_OLED_LEAKAGE_FLOOR_LUX, State};
+
+        const MS: u64 = 1_000_000;
+        let mut state = State::default();
+        // Cover screen covered (back 0) in a dark room: the inner screen only
+        // sees its own OLED leakage, at the floor, so nothing brightens.
+        state.last_back_lux = Some(0.0);
+        state.last_front_lux = Some(FRONT_OLED_LEAKAGE_FLOOR_LUX);
+        assert_eq!(state.feed_fused_light(0), Some(0.0));
+
+        // A torch on the inner screen reads 500 lux: 440 after the floor, and
+        // the fused value brightens at once.
+        state.last_front_lux = Some(500.0);
+        let bright_at = 1_000 * MS;
+        let first = state
+            .feed_fused_light(bright_at)
+            .expect("brightens at once");
+        assert!((first - 154.0).abs() < 0.01, "{first}");
+
+        // Reaches near the new level well within a second.
+        let mut last = first;
+        let mut i = 1;
+        while last < 400.0 && i <= 20 {
+            if let Some(next) = state.feed_fused_light(bright_at + i * 50 * MS) {
+                last = next;
+            }
+            i += 1;
+        }
+        assert!(last > 400.0, "{last}");
+        assert!(i * 50 < 1_000, "{} ms", i * 50);
+    }
+
+    #[test]
+    fn front_oled_leakage_floor_does_not_self_brighten() {
+        use super::State;
+
+        const MS: u64 = 1_000_000;
+        let mut state = State::default();
+        state.last_back_lux = Some(0.0);
+        // A dark room: the inner screen's OLED leakage reads 45 lux, below
+        // the 60 lux floor, so the fused value stays 0 and never brightens.
+        state.last_front_lux = Some(45.0);
+        assert_eq!(state.feed_fused_light(0), Some(0.0));
+        for i in 1..=100 {
+            assert_eq!(state.feed_fused_light(i * 100 * MS), None, "at {i}");
+            assert_eq!(state.raw_light.published, 0.0);
+        }
+
+        // At the floor exactly the effective front light is still zero.
+        let mut floor = State::default();
+        floor.last_front_lux = Some(60.0);
+        assert_eq!(floor.feed_fused_light(0), Some(0.0));
+    }
+
+    #[test]
+    fn front_light_lux_uses_crgb_or_clear() {
+        use super::front_light_lux;
+
+        // Eight or more floats: the four CRGB channels use the same TCS3720
+        // formula as the back light sensor (indoor: about 17.9 lux).
+        let mut values = vec![0.0f32; 8];
+        values[4..8].copy_from_slice(&[694.25, 333.0, 232.25, 139.0]);
+        assert!((front_light_lux(&values).unwrap() - 17.9).abs() < 0.05);
+        // Shorter frames: Clear (first) at a quarter.
+        assert_eq!(front_light_lux(&[800.0]), Some(200.0));
+        assert_eq!(front_light_lux(&[]), None);
+        assert_eq!(front_light_lux(&[f32::NAN]), None);
+        // A formula that cannot be used falls back to Clear.
+        let mut bad = vec![0.0f32; 8];
+        bad[0] = 800.0;
+        bad[4] = -1.0;
+        assert_eq!(front_light_lux(&bad), Some(200.0));
     }
 }
