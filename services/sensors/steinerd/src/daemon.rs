@@ -1415,11 +1415,18 @@ fn back_tcs3720_crgb_to_lux(c: f32, r: f32, g: f32, b: f32) -> Option<f32> {
 
 /// Smooths a TCS3720 light reading and publishes only on a noticeable change
 /// after a cooldown, so 5-10 Hz noise does not flicker the backlight.
+///
+/// Filtering is asymmetric: brightening stays quick (0.35 blend, 0.8 s
+/// cooldown, 0.20 hysteresis), while dimming is slow (0.12 blend) and must
+/// hold for 4 s at a 0.35 hysteresis before anything is published. The rear
+/// light sensor is on the cover screen, where a hand can briefly cover it.
 #[derive(Default)]
 struct RawLightFilter {
     smoothed: Option<f32>,
     published: f32,
     published_at: u64,
+    /// When a dark-enough reading first became a dim candidate, in ns.
+    dim_pending_since: Option<u64>,
 }
 
 impl RawLightFilter {
@@ -1440,23 +1447,57 @@ impl RawLightFilter {
             self.smoothed = Some(lux);
             self.published = lux;
             self.published_at = ns;
+            self.dim_pending_since = None;
             return Some(lux);
         };
-        let smoothed = prev * 0.65 + lux * 0.35;
+
+        // Upward: brightening stays responsive, and any reading at or above
+        // the published value abandons a pending dim at once.
+        if lux >= self.published {
+            self.dim_pending_since = None;
+            let alpha_up = 0.35;
+            let cooldown_up = 800_000_000;
+            let delta_up = 0.20;
+            let smoothed = prev * (1.0 - alpha_up) + lux * alpha_up;
+            self.smoothed = Some(smoothed);
+            let delta = ((smoothed + 1.0).ln() - (self.published + 1.0).ln()).abs();
+            if smoothed >= self.published
+                && delta >= delta_up
+                && ns.saturating_sub(self.published_at) >= cooldown_up
+            {
+                self.published = smoothed;
+                self.published_at = ns;
+                return Some(smoothed);
+            }
+            return None;
+        }
+
+        // Downward: slow smoothing, a raised hysteresis and a long hold so
+        // a hand over the cover-screen light sensor cannot dim the screen.
+        let alpha_down = 0.12;
+        let delta_down = 0.35;
+        let dim_hold = 4_000_000_000;
+        let dim_gap = 2_500_000_000;
+        let smoothed = prev * (1.0 - alpha_down) + lux * alpha_down;
         self.smoothed = Some(smoothed);
         let delta = ((smoothed + 1.0).ln() - (self.published + 1.0).ln()).abs();
-        let cooldown = if smoothed >= self.published {
-            500_000_000
+        if smoothed < self.published && delta >= delta_down {
+            let pending = *self.dim_pending_since.get_or_insert(ns);
+            if ns.saturating_sub(pending) >= dim_hold
+                && ns.saturating_sub(self.published_at) >= dim_gap
+            {
+                // One downward publish drops at most 35 % of what was
+                // published: a real dark room fades down in gentle steps.
+                let published = smoothed.max(self.published * 0.65);
+                self.published = published;
+                self.published_at = ns;
+                self.dim_pending_since = None;
+                return Some(published);
+            }
         } else {
-            1_000_000_000
-        };
-        if delta >= 0.18 && ns.saturating_sub(self.published_at) >= cooldown {
-            self.published = smoothed;
-            self.published_at = ns;
-            Some(smoothed)
-        } else {
-            None
+            self.dim_pending_since = None;
         }
+        None
     }
 }
 
@@ -1552,15 +1593,11 @@ mod tests {
         // Brightening: past the 0.5 s cooldown a large change publishes.
         let mut bright = RawLightFilter::default();
         assert_eq!(bright.feed(800.0, 0), Some(200.0));
-        assert_eq!(bright.feed(8000.0, S / 2 - 1), None); // cooldown not over
-        let published = bright.feed(8000.0, S / 2).expect("brightens after 0.5 s");
+        assert_eq!(bright.feed(8000.0, 800_000_000 - 1), None); // cooldown not over
+        let published = bright
+            .feed(8000.0, 800_000_000)
+            .expect("brightens after 0.8 s");
         assert!(published > 200.0);
-
-        // Dimming: requires 1 s since the last publication.
-        let mut dim = RawLightFilter::default();
-        assert_eq!(dim.feed(8000.0, 0), Some(2000.0));
-        assert_eq!(dim.feed(0.0, S - 1), None);
-        assert!(dim.feed(0.0, S).is_some());
 
         // Reset makes the next valid sample publish immediately.
         f.reset();
@@ -1581,14 +1618,97 @@ mod tests {
         let mut clear = RawLightFilter::default();
         let mut lux = RawLightFilter::default();
         assert_eq!(clear.feed(800.0, 0), lux.feed_lux(200.0, 0));
-        // EMA is 0.65 * prev + 0.35 * lux; brightness needs the 0.5 s cooldown.
+        // EMA is 0.65 * prev + 0.35 * lux; brightness needs the 0.8 s cooldown.
         let mut ema = RawLightFilter::default();
         assert_eq!(ema.feed_lux(100.0, 0), Some(100.0));
-        let smoothed = ema.feed_lux(1000.0, 500_000_000).unwrap();
+        let smoothed = ema.feed_lux(1000.0, 800_000_000).unwrap();
         assert!((smoothed - 415.0).abs() < 0.01, "{smoothed}");
         let mut early = RawLightFilter::default();
         assert_eq!(early.feed_lux(100.0, 0), Some(100.0));
-        assert_eq!(early.feed_lux(1000.0, 500_000_000 - 1), None);
+        assert_eq!(early.feed_lux(1000.0, 800_000_000 - 1), None);
+    }
+
+    #[test]
+    fn back_light_short_occlusion_does_not_dim() {
+        use super::RawLightFilter;
+
+        const MS: u64 = 1_000_000;
+        let mut f = RawLightFilter::default();
+        assert_eq!(f.feed_lux(100.0, 0), Some(100.0));
+
+        // A hand covers the cover-screen light sensor: 0 lux for 2.5 s.
+        for i in 1..=25 {
+            assert_eq!(f.feed_lux(0.0, i * 100 * MS), None, "dimmed at {i}");
+        }
+        assert!(f.dim_pending_since.is_some());
+        // The hand leaves before the 4 s hold: the light returns and no dim
+        // is published.
+        for i in 26..=50 {
+            assert_eq!(f.feed_lux(100.0, i * 100 * MS), None, "dimmed at {i}");
+        }
+        assert!(f.dim_pending_since.is_none());
+        assert_eq!(f.published, 100.0);
+    }
+
+    #[test]
+    fn back_light_sustained_dark_dims_in_slow_steps() {
+        use super::RawLightFilter;
+
+        const MS: u64 = 1_000_000;
+        let mut f = RawLightFilter::default();
+        assert_eq!(f.feed_lux(100.0, 0), Some(100.0));
+
+        // The room stays dark at 0 lux for 20 s.
+        let mut published = Vec::new();
+        for i in 1..=200 {
+            if let Some(lux) = f.feed_lux(0.0, i * 100 * MS) {
+                published.push((i * 100, lux));
+            }
+        }
+        assert_eq!(published.len(), 4, "{published:?}");
+
+        // The first drop waits out the full 4 s hold (after the smoothing
+        // lead-in), and is a soft 35 % cut rather than a jump to zero.
+        let (first_at, first) = published[0];
+        assert!(first_at >= 4_000, "{first_at} ms");
+        assert!((first - 65.0).abs() < 0.01, "{first}");
+
+        // Each further step is another gentle cut, not a sudden drop.
+        let mut last = 100.0_f32;
+        for &(_, lux) in &published {
+            assert!(lux >= last * 0.65 - 0.01, "{lux} from {last}");
+            assert!(lux < last, "{lux} from {last}");
+            last = lux;
+        }
+        assert!(last > 10.0, "{last}");
+    }
+
+    #[test]
+    fn back_light_sudden_brightening_is_prompt() {
+        use super::RawLightFilter;
+
+        const MS: u64 = 1_000_000;
+        let mut f = RawLightFilter::default();
+        assert_eq!(f.feed_lux(10.0, 0), Some(10.0));
+        assert_eq!(f.feed_lux(10.0, 1_000 * MS), None);
+
+        // From a dark room to bright light: the first bright sample already
+        // publishes, with the 0.35 upward blend.
+        let bright_at = 2_000 * MS;
+        let first = f.feed_lux(1000.0, bright_at).expect("brightens at once");
+        assert!((first - 356.5).abs() < 0.01, "{first}");
+
+        // It reaches near the new level within a second.
+        let mut last = first;
+        let mut i = 1;
+        while last < 900.0 && i <= 20 {
+            if let Some(next) = f.feed_lux(1000.0, bright_at + i * 50 * MS) {
+                last = next;
+            }
+            i += 1;
+        }
+        assert!(last > 900.0, "{last}");
+        assert!(i * 50 < 1_000, "{} ms", i * 50);
     }
 
     #[test]
