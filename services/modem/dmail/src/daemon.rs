@@ -1856,7 +1856,7 @@ impl Life {
                     && self.fivega_refresh_at.is_none_or(|at| at.elapsed() >= FIVEGA_REFRESH_DEBOUNCE)
                 {
                     self.fivega_refresh_at = Some(Instant::now());
-                    let next = if network::is_5ga_active(&self.nas).await {
+                    let next = if network::is_5ga_active(&self.m.nas).await {
                         "5ga"
                     } else {
                         "5g"
