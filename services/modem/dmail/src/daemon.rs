@@ -69,6 +69,7 @@ const VOICE_PREF_DEBOUNCE: Duration = Duration::from_secs(2);
 /// Minimum interval between proactive secondary network refreshes triggered by
 /// primary network or secondary signal indications.
 const SECONDARY_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
+const FIVEGA_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
 
 fn voice_preference_for_ims(ims: Registration) -> network::VoicePreference {
     network::wanted_voice_preference(ims == Registration::Registered)
@@ -428,6 +429,7 @@ impl Daemon<'_> {
             secondary: None,
             secondary_calls: Vec::new(),
             secondary_refresh_at: None,
+            fivega_refresh_at: None,
             wds2: None,
             attached: false,
             port_ready: false,
@@ -1169,6 +1171,7 @@ struct Life {
     /// When the last proactive secondary network refresh was triggered, to
     /// throttle the refreshes driven by signal indications.
     secondary_refresh_at: Option<Instant>,
+    fivega_refresh_at: Option<Instant>,
     /// Dedicated WDS client for the secondary subscription (slot 2 / mux 2).
     wds2: Option<Rc<Client>>,
     /// Registered with packet service attached.
@@ -1843,8 +1846,27 @@ impl Life {
                 if !d.settings.radio_enabled {
                     return;
                 }
+                let mut changed = false;
                 if let Some(signal) = network::parse_signal(&msg).filter(|&s| s != self.primary_net.signal) {
                     self.primary_net.signal = signal;
+                    changed = true;
+                }
+                if self.primary_net.state == "registered"
+                    && matches!(self.primary_net.technology.as_str(), "5g" | "5ga")
+                    && self.fivega_refresh_at.is_none_or(|at| at.elapsed() >= FIVEGA_REFRESH_DEBOUNCE)
+                {
+                    self.fivega_refresh_at = Some(Instant::now());
+                    let next = if network::is_5ga_active(&self.nas).await {
+                        "5ga"
+                    } else {
+                        "5g"
+                    };
+                    if next != self.primary_net.technology {
+                        self.primary_net.technology = next.into();
+                        changed = true;
+                    }
+                }
+                if changed {
                     self.sync_modem_props(d, props);
                 }
             }
