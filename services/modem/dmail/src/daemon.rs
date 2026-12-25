@@ -66,6 +66,9 @@ const GNSS_SESSION: u8 = 1;
 const XTRA_RETRY: Duration = Duration::from_secs(600);
 /// Minimum interval between identical SetSystemSelectionPreference writes.
 const VOICE_PREF_DEBOUNCE: Duration = Duration::from_secs(2);
+/// Minimum interval between proactive secondary network refreshes triggered by
+/// primary network or secondary signal indications.
+const SECONDARY_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
 
 fn voice_preference_for_ims(ims: Registration) -> network::VoicePreference {
     network::wanted_voice_preference(ims == Registration::Registered)
@@ -424,6 +427,7 @@ impl Daemon<'_> {
             primary_net: SlotNet::default(),
             secondary: None,
             secondary_calls: Vec::new(),
+            secondary_refresh_at: None,
             wds2: None,
             attached: false,
             port_ready: false,
@@ -1162,6 +1166,9 @@ struct Life {
     /// Secondary standby subscription (DSDS), opened when a second SIM is present.
     secondary: Option<Secondary>,
     secondary_calls: Vec<Tracked>,
+    /// When the last proactive secondary network refresh was triggered, to
+    /// throttle the refreshes driven by signal indications.
+    secondary_refresh_at: Option<Instant>,
     /// Dedicated WDS client for the secondary subscription (slot 2 / mux 2).
     wds2: Option<Rc<Client>>,
     /// Registered with packet service attached.
@@ -1706,7 +1713,11 @@ impl Life {
                         (sec.net.state.clone(), sec.net.technology.clone(), sec.net.attached),
                     )
                 };
-                let next_signal = if radio_changed {
+                let signal_missing = self
+                    .secondary
+                    .as_ref()
+                    .is_some_and(|sec| sec.net.signal == 0);
+                let next_signal = if radio_changed || (s.registered() && signal_missing) {
                     Some(match network::signal(&nas).await {
                         Ok(signal) => signal.unwrap_or(0),
                         Err(e) => {
@@ -1749,6 +1760,9 @@ impl Life {
                 if let Some(signal) = next_signal {
                     sec.net.signal = signal;
                 }
+                if !s.registered() {
+                    sec.net.signal = 0;
+                }
             }
             Err(e) => log(format!("DSDS sim {slot} serving system: {e}")),
         }
@@ -1758,6 +1772,28 @@ impl Life {
             self.retry_at = Some(Instant::now());
         }
         self.sync_modem_props(d, props);
+    }
+
+    /// Refreshes the secondary subscription's network state when an
+    /// indication suggests it may have changed, throttled to avoid turning
+    /// indication storms into a QMI request loop.
+    async fn nudge_secondary_network(&mut self, d: &Daemon<'_>, props: &mut ModemProps) {
+        if !d.settings.radio_enabled
+            || !self
+                .secondary
+                .as_ref()
+                .is_some_and(|s| s.net.state != "registered")
+        {
+            return;
+        }
+        if self
+            .secondary_refresh_at
+            .is_some_and(|at| at.elapsed() < SECONDARY_REFRESH_DEBOUNCE)
+        {
+            return;
+        }
+        self.secondary_refresh_at = Some(Instant::now());
+        self.refresh_secondary_network(d, props).await;
     }
 
     async fn on_nas(&mut self, d: &Daemon<'_>, props: &mut ModemProps, msg: Message) {
@@ -1796,6 +1832,13 @@ impl Life {
             }
             network::SERVING_SYSTEM | network::SYSTEM_INFO_IND => {
                 self.refresh_network(d, props).await;
+                if self
+                    .secondary
+                    .as_ref()
+                    .is_some_and(|s| s.net.state != "registered")
+                {
+                    self.nudge_secondary_network(d, props).await;
+                }
             }
             network::SELECTION_PREFERENCE => self.hold_voice_preference().await,
             _ => {}
@@ -1842,6 +1885,14 @@ impl Life {
                     }
                     if changed {
                         self.sync_modem_props(d, props);
+                    }
+                    if signal > 0
+                        && self
+                            .secondary
+                            .as_ref()
+                            .is_some_and(|s| s.net.state != "registered")
+                    {
+                        self.nudge_secondary_network(d, props).await;
                     }
                 }
             }
