@@ -213,6 +213,36 @@ async fn status() -> Result {
         Some(percent) => println!("signal: {percent}%"),
         None => println!("signal: none"),
     }
+    for (sub, label, slot) in [
+        (network::SUBSCRIPTION_PRIMARY, "primary", cards.primary),
+        (network::SUBSCRIPTION_SECONDARY, "secondary", cards.secondary),
+    ] {
+        let Some(slot) = slot else {
+            continue;
+        };
+        let sub_nas = client(service::NAS).await?;
+        if let Err(e) = network::bind_subscription(&sub_nas, sub).await {
+            println!("sim {slot} ({label}): NAS bind failed: {e}");
+            continue;
+        }
+        let sub_s = network::serving(&sub_nas).await?;
+        let sub_shown = network::shown_network(&sub_nas, &sub_s).await?;
+        let op = sub_s
+            .plmn
+            .as_ref()
+            .map(|(mcc, mnc, name)| format!(", operator {name} ({mcc}-{mnc:02})"))
+            .unwrap_or_default();
+        let sig = network::signal(&sub_nas)
+            .await
+            .ok()
+            .flatten()
+            .map(|p| format!(", signal {p}%"))
+            .unwrap_or_default();
+        println!(
+            "sim {slot} ({label}): {}{op}{sig}",
+            network_line(&sub_s, sub_shown),
+        );
+    }
     Ok(())
 }
 

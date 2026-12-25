@@ -30,6 +30,17 @@ pub const CARD_PRESENT: u8 = 1;
 pub const APP_USIM: u8 = 2;
 pub const APP_READY: u8 = 7;
 
+/// The GW provisioning session currently carrying `slot` (1-based), if any.
+pub fn slot_session(status: &Status, slot: u8) -> Option<u8> {
+    if status.primary == Some(slot) {
+        Some(SESSION_PRIMARY_GW)
+    } else if status.secondary == Some(slot) {
+        Some(SESSION_SECONDARY_GW)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pin {
     NotInitialized,
@@ -159,11 +170,28 @@ pub fn parse_status_indication(msg: &Message) -> Result<Status, Error> {
 /// Activates the primary provisioning session on `slot` (1-based) with
 /// `aid`. An already active session counts as success.
 pub async fn activate(uim: &Client, slot: u8, aid: &[u8]) -> Result<(), Error> {
+    activate_session(uim, SESSION_PRIMARY_GW, slot, aid).await
+}
+
+/// Builds a UIM Change Provisioning Session (0x0038) activation request for
+/// `session` (`SESSION_PRIMARY_GW` or `SESSION_SECONDARY_GW`).
+pub fn activate_session_request(session: u8, slot: u8, aid: &[u8]) -> Message {
     let mut info = vec![slot, aid.len() as u8];
     info.extend_from_slice(aid);
-    let msg = Message::request(CHANGE_PROVISIONING_SESSION)
-        .with(0x01, [SESSION_PRIMARY_GW, 1])
-        .with(0x10, info);
+    Message::request(CHANGE_PROVISIONING_SESSION)
+        .with(0x01, [session, 1])
+        .with(0x10, info)
+}
+
+/// Activates `session` (`SESSION_PRIMARY_GW` or `SESSION_SECONDARY_GW`) on
+/// `slot` (1-based) with `aid`. An already active session counts as success.
+pub async fn activate_session(
+    uim: &Client,
+    session: u8,
+    slot: u8,
+    aid: &[u8],
+) -> Result<(), Error> {
+    let msg = activate_session_request(session, slot, aid);
     match uim.call(msg, TIMEOUT).await {
         Err(Error::Qmi(NO_EFFECT)) => Ok(()),
         other => other.map(drop),
@@ -206,11 +234,16 @@ pub fn parse_spn(file: &[u8]) -> Option<String> {
 
 /// The provider name the SIM holds, if it holds one.
 pub async fn service_provider_name(uim: &Client) -> Result<Option<String>, Error> {
+    service_provider_name_for(uim, SESSION_PRIMARY_GW).await
+}
+
+/// The provider name held by the SIM on `session`.
+pub async fn service_provider_name_for(uim: &Client, session: u8) -> Result<Option<String>, Error> {
     let mut file = EF_SPN.to_le_bytes().to_vec();
     file.push(ADF_USIM_PATH.len() as u8);
     file.extend_from_slice(&ADF_USIM_PATH);
     let msg = Message::request(READ_TRANSPARENT)
-        .with(0x01, [SESSION_PRIMARY_GW, 0])
+        .with(0x01, [session, 0])
         .with(0x02, file)
         // Offset 0, length 0: the whole file.
         .with(0x03, [0, 0, 0, 0]);
@@ -230,10 +263,19 @@ pub async fn verify_pin1(
     uim: &Client,
     pin: &[u8],
 ) -> Result<(Result<(), Error>, Option<(u8, u8)>), Error> {
+    verify_pin1_for(uim, SESSION_PRIMARY_GW, pin).await
+}
+
+/// Verifies PIN1 once for the SIM on `session`.
+pub async fn verify_pin1_for(
+    uim: &Client,
+    session: u8,
+    pin: &[u8],
+) -> Result<(Result<(), Error>, Option<(u8, u8)>), Error> {
     let mut info = vec![PIN1, pin.len() as u8];
     info.extend_from_slice(pin);
     let msg = Message::request(VERIFY_PIN)
-        .with(0x01, [SESSION_PRIMARY_GW, 0])
+        .with(0x01, [session, 0])
         .with(0x02, info);
     let reply = uim.request(msg, TIMEOUT).await?;
     let retries = match reply.tlv(0x10) {
@@ -304,5 +346,22 @@ mod tests {
         let v = [0, 1, 0xff, 0xff, 0, 0, 0xff, 0xff, 0];
         let status = parse_card_status(&v).unwrap();
         assert_eq!((status.primary, status.secondary), (Some(2), Some(1)));
+        assert_eq!(slot_session(&status, 2), Some(SESSION_PRIMARY_GW));
+        assert_eq!(slot_session(&status, 1), Some(SESSION_SECONDARY_GW));
+        assert_eq!(slot_session(&status, 3), None);
+    }
+
+    #[test]
+    fn builds_primary_and_secondary_activation_requests() {
+        let aid = [0xa0u8, 0x00, 0x87];
+        let p = activate_session_request(SESSION_PRIMARY_GW, 1, &aid);
+        assert_eq!(p.id, CHANGE_PROVISIONING_SESSION);
+        assert_eq!(p.tlv(0x01), Some(&[0u8, 1][..]));
+        assert_eq!(p.tlv(0x10), Some(&[1u8, 3, 0xa0, 0x00, 0x87][..]));
+
+        let s = activate_session_request(SESSION_SECONDARY_GW, 2, &aid);
+        assert_eq!(s.id, CHANGE_PROVISIONING_SESSION);
+        assert_eq!(s.tlv(0x01), Some(&[2u8, 1][..]));
+        assert_eq!(s.tlv(0x10), Some(&[2u8, 3, 0xa0, 0x00, 0x87][..]));
     }
 }

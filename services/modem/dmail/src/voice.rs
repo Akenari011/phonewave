@@ -19,6 +19,11 @@ const HOLD_ACTIVE_ACCEPT_WAITING_OR_HELD: u8 = 0x03;
 const STOP_DTMF: u16 = 0x2a;
 pub const ALL_CALL_STATUS_IND: u16 = 0x2e;
 const ALL_CALL_INFO: u16 = 0x2f;
+/// QMI VOICE Bind Subscription (0x0044): TLV 0x01 is a 1-byte enum
+/// (0 primary, 1 secondary, 2 tertiary) per Qualcomm `voice_service_v02`.
+const BIND_SUBSCRIPTION: u16 = 0x44;
+pub const SUBSCRIPTION_PRIMARY: u8 = 0;
+pub const SUBSCRIPTION_SECONDARY: u8 = 1;
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// How long each DTMF digit sounds, and the pause after it.
 const DTMF_TONE: Duration = Duration::from_millis(120);
@@ -133,6 +138,19 @@ fn parse_calls(msg: &Message, info: u8, numbers: u8) -> Vec<Call> {
 }
 
 /// Starts a call; its id follows the modem's calls from here on.
+/// Builds a VOICE Bind Subscription (0x0044) request.
+pub fn bind_subscription_request(subscription: u8) -> Message {
+    Message::request(BIND_SUBSCRIPTION).with(0x01, [subscription])
+}
+
+/// Binds this VOICE client to `subscription` (0 primary, 1 secondary).
+pub async fn bind_subscription(voice: &Client, subscription: u8) -> Result<(), Error> {
+    voice
+        .call(bind_subscription_request(subscription), TIMEOUT)
+        .await
+        .map(drop)
+}
+
 pub async fn dial(voice: &Client, number: &str) -> Result<u8, Error> {
     let reply = voice
         .call(
@@ -267,5 +285,15 @@ mod tests {
             (0x10, &[1, 1, 0, 9, b'1']),
         ]);
         assert_eq!(parse_status(&msg)[0].number, "");
+    }
+
+    #[test]
+    fn encodes_voice_bind_subscription() {
+        let p = bind_subscription_request(SUBSCRIPTION_PRIMARY);
+        let s = bind_subscription_request(SUBSCRIPTION_SECONDARY);
+        assert_eq!(p.id, 0x44);
+        assert_eq!(p.tlv(0x01), Some(&[0u8][..]));
+        assert_eq!(s.id, 0x44);
+        assert_eq!(s.tlv(0x01), Some(&[1u8][..]));
     }
 }

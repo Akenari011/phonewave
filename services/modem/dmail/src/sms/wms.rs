@@ -12,6 +12,11 @@ const DELETE: u16 = 0x24;
 const LIST_MESSAGES: u16 = 0x31;
 const GET_ROUTES: u16 = 0x33;
 const SEND_ACK: u16 = 0x37;
+/// QMI WMS Bind Subscription (0x004C): TLV 0x01 is a 1-byte enum
+/// (0 primary, 1 secondary, 2 tertiary) per Qualcomm `wireless_messaging_service_v01`.
+const BIND_SUBSCRIPTION: u16 = 0x4c;
+pub const SUBSCRIPTION_PRIMARY: u8 = 0;
+pub const SUBSCRIPTION_SECONDARY: u8 = 1;
 
 /// Message format for GSM/UMTS point-to-point SMS.
 const FORMAT_GW_PP: u8 = 6;
@@ -59,6 +64,18 @@ pub fn parse_event(msg: &Message) -> Vec<Incoming> {
         out.push(Incoming::Stored { storage, index });
     }
     out
+}
+
+/// Builds a WMS Bind Subscription (0x004C) request.
+pub fn bind_subscription_request(subscription: u8) -> Message {
+    Message::request(BIND_SUBSCRIPTION).with(0x01, [subscription])
+}
+
+/// Binds this WMS client to `subscription` (0 primary, 1 secondary).
+pub async fn bind_subscription(wms: &Client, subscription: u8) -> Result<(), Error> {
+    wms.call(bind_subscription_request(subscription), TIMEOUT)
+        .await
+        .map(drop)
 }
 
 /// Asks for an event report on every new message.
@@ -225,5 +242,15 @@ mod tests {
             (routes[1].class, routes[1].storage, routes[1].action),
             (1, 0xff, 3)
         );
+    }
+
+    #[test]
+    fn encodes_wms_bind_subscription() {
+        let p = bind_subscription_request(SUBSCRIPTION_PRIMARY);
+        let s = bind_subscription_request(SUBSCRIPTION_SECONDARY);
+        assert_eq!(p.id, 0x4c);
+        assert_eq!(p.tlv(0x01), Some(&[0u8][..]));
+        assert_eq!(s.id, 0x4c);
+        assert_eq!(s.tlv(0x01), Some(&[1u8][..]));
     }
 }

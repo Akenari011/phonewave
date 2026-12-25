@@ -76,6 +76,10 @@ async fn ask<T>(
     rx.recv().await.map_err(|_| gone())?
 }
 
+/// Per-SIM runtime state reported on `Modem1.SimStates` (`a(yssysbb)`):
+/// `(slot, state, technology, signal, operator, roaming, attached)`.
+pub type SimStatus = (u8, String, String, u8, String, bool, bool);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModemProps {
     pub state: String,
@@ -93,6 +97,8 @@ pub struct ModemProps {
     pub radio_powered: bool,
     /// What the network last refused and when; empty and 0 for nothing.
     pub last_reject: (String, i64),
+    /// Per-slot runtime status for dual-SIM standby (DSDS).
+    pub sim_states: Vec<SimStatus>,
 }
 
 impl ModemProps {
@@ -111,6 +117,7 @@ impl ModemProps {
             ims: "off".into(),
             radio_powered: true,
             last_reject: (String::new(), 0),
+            sim_states: Vec::new(),
         }
     }
 }
@@ -192,6 +199,13 @@ impl Modem {
     #[zbus(property)]
     fn last_reject(&self) -> (String, i64) {
         self.props.last_reject.clone()
+    }
+
+    /// Per-slot registration snapshots: `(slot, state, technology, signal,
+    /// operator, roaming, attached)`.
+    #[zbus(property)]
+    fn sim_states(&self) -> Vec<SimStatus> {
+        self.props.sim_states.clone()
     }
 
     /// One attempt. The PIN is never stored.
@@ -1245,7 +1259,10 @@ async fn apply(conn: &Connection, out: Out) -> zbus::Result<()> {
             if old.last_reject != p.last_reject {
                 m.last_reject_changed(e).await?;
             }
-        }
+            if old.sim_states != p.sim_states {
+                m.sim_states_changed(e).await?;
+            }
+       }
         Out::Data(p) => {
             let iface = server.interface::<_, Data>(PATH).await?;
             let mut d = iface.get_mut().await;

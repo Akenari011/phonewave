@@ -28,6 +28,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ENDPOINT_EMBEDDED: u32 = 4;
 /// The subscription the primary SIM session serves, whichever slot it is on.
 pub const SUBSCRIPTION_PRIMARY: u32 = 1;
+/// The subscription the secondary SIM session serves (QMI WDS 0x00AF).
+pub const SUBSCRIPTION_SECONDARY: u32 = 2;
 
 /// The hardware data endpoint between the modem and the SoC's IPA.
 #[derive(Clone, Copy, Debug)]
@@ -133,11 +135,26 @@ pub async fn bind_mux(wds: &Client, endpoint: Endpoint, mux_id: u8) -> Result<()
     wds.call(msg, TIMEOUT).await.map(drop)
 }
 
+/// Builds a WDS Bind Subscription (0x00AF) request (TLV 0x01: u32 LE).
+pub fn bind_subscription_request(subscription: u32) -> Message {
+    Message::request(WDS_BIND_SUBSCRIPTION).with(0x01, subscription.to_le_bytes())
+}
+
 /// Ties this WDS client to `subscription`. A modem with two SIMs refuses
 /// to start a session for a client that names none.
 pub async fn bind_subscription(wds: &Client, subscription: u32) -> Result<(), Error> {
-    let msg = Message::request(WDS_BIND_SUBSCRIPTION).with(0x01, subscription.to_le_bytes());
-    wds.call(msg, TIMEOUT).await.map(drop)
+    wds.call(bind_subscription_request(subscription), TIMEOUT)
+        .await
+        .map(drop)
+}
+
+/// Default `(netdev, mux_id, wds_subscription)` for a SIM slot (1 or 2).
+/// Leaves mux 3 and 5..12 for IMS bearers and mux 4 for link-local.
+pub fn data_path_for_slot(slot: u8) -> (&'static str, u8, u32) {
+    match slot {
+        2 => ("rmnet_data1", 2, SUBSCRIPTION_SECONDARY),
+        _ => ("rmnet_data0", 1, SUBSCRIPTION_PRIMARY),
+    }
 }
 
 pub async fn prefer_ipv4(wds: &Client) -> Result<(), Error> {
@@ -376,5 +393,19 @@ mod tests {
             parse_data_format(&partial).to_string(),
             "link_prot=2 ul_agg=- dl_agg=- dl_max_datagrams=- dl_max_size=-"
         );
+    }
+
+    #[test]
+    fn maps_slots_to_distinct_data_paths_and_subscriptions() {
+        assert_eq!(data_path_for_slot(1), ("rmnet_data0", 1, SUBSCRIPTION_PRIMARY));
+        assert_eq!(
+            data_path_for_slot(2),
+            ("rmnet_data1", 2, SUBSCRIPTION_SECONDARY)
+        );
+        let req1 = bind_subscription_request(SUBSCRIPTION_PRIMARY);
+        let req2 = bind_subscription_request(SUBSCRIPTION_SECONDARY);
+        assert_eq!(req1.id, 0xaf);
+        assert_eq!(req1.tlv(0x01), Some(&[1u8, 0, 0, 0][..]));
+        assert_eq!(req2.tlv(0x01), Some(&[2u8, 0, 0, 0][..]));
     }
 }

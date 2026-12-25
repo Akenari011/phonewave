@@ -9,6 +9,11 @@ pub const SERVING_SYSTEM: u16 = 0x24;
 const GET_HOME_NETWORK: u16 = 0x25;
 const SET_SELECTION_PREFERENCE: u16 = 0x33;
 pub const SELECTION_PREFERENCE: u16 = 0x34;
+/// QMI NAS Bind Subscription (0x0045): TLV 0x01 is a 1-byte enum
+/// (0 primary, 1 secondary, 2 tertiary) per Qualcomm `network_access_service_v01`.
+const BIND_SUBSCRIPTION: u16 = 0x45;
+pub const SUBSCRIPTION_PRIMARY: u8 = 0;
+pub const SUBSCRIPTION_SECONDARY: u8 = 1;
 const SYSTEM_INFO: u16 = 0x4d;
 pub const SYSTEM_INFO_IND: u16 = 0x4e;
 pub const SIGNAL_INFO: u16 = 0x4f;
@@ -42,6 +47,18 @@ impl Technology {
             Technology::G5 => "5g",
         }
     }
+}
+
+/// Builds a NAS Bind Subscription (0x0045) request.
+pub fn bind_subscription_request(subscription: u8) -> Message {
+    Message::request(BIND_SUBSCRIPTION).with(0x01, [subscription])
+}
+
+/// Binds this NAS client to `subscription` (0 primary, 1 secondary).
+pub async fn bind_subscription(nas: &Client, subscription: u8) -> Result<(), Error> {
+    nas.call(bind_subscription_request(subscription), TIMEOUT)
+        .await
+        .map(drop)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -950,5 +967,15 @@ mod tests {
         let r = parse_reject(&msg).unwrap();
         assert_eq!((r.domain, r.cause_name()), (2, "PS services not allowed"));
         assert_eq!(r.to_string(), "4G data: PS services not allowed (cause 7)");
+    }
+
+    #[test]
+    fn encodes_nas_bind_subscription() {
+        let p = bind_subscription_request(SUBSCRIPTION_PRIMARY);
+        let s = bind_subscription_request(SUBSCRIPTION_SECONDARY);
+        assert_eq!(p.id, 0x45);
+        assert_eq!(p.tlv(0x01), Some(&[0u8][..]));
+        assert_eq!(s.id, 0x45);
+        assert_eq!(s.tlv(0x01), Some(&[1u8][..]));
     }
 }

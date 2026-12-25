@@ -50,8 +50,6 @@ const CRASH_LIMIT: usize = 3;
 const CRASH_WINDOW: Duration = Duration::from_secs(600);
 /// Where the kernel lists remote processors.
 const REMOTEPROC: &str = "/sys/class/remoteproc";
-const LINK: &str = "rmnet_data0";
-const MUX_ID: u8 = 1;
 const ROUTE_METRIC: u32 = 10000;
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LAST_RETRY: Duration = Duration::from_secs(60);
@@ -113,9 +111,13 @@ pub struct Daemon<'a> {
 enum Event {
     Uim(Message),
     Nas(Message),
+    Nas2(Message),
     Wds(Message),
+    Wds2(Message),
     Wms(Message),
+    Wms2(Message),
     Voice(Message),
+    Voice2(Message),
     Gnss(Message),
     Ims(Registration),
     /// The IPv4 routing table changed.
@@ -372,6 +374,12 @@ impl Daemon<'_> {
             wda: client(service::WDA)?,
             voice: client(service::VOICE)?,
         };
+        let addrs = ServiceAddrs {
+            nas: found[&service::NAS],
+            wds: found[&service::WDS],
+            wms: found[&service::WMS],
+            voice: found[&service::VOICE],
+        };
         // Watched from here on: the modem can go away while it comes up.
         let (tx, rx) = async_channel::unbounded();
         let watch = watch_services(self.ex, lookup, found, tx.clone());
@@ -408,9 +416,15 @@ impl Daemon<'_> {
         }
         let mut life = Life {
             m,
+            addrs,
             netlink: Netlink::new().map_err(|e| format!("rtnetlink: {e}"))?,
             endpoint: self.device.endpoint()?,
+            primary_slot: self.settings.sim_slot,
             sim: Sim::Missing,
+            primary_net: SlotNet::default(),
+            secondary: None,
+            secondary_calls: Vec::new(),
+            wds2: None,
             attached: false,
             port_ready: false,
             apn: None,
@@ -439,8 +453,11 @@ impl Daemon<'_> {
             life.read_number(&mut props).await;
         }
         life.refresh_network(self, &mut props).await;
+        life.refresh_secondary_network(self, &mut props).await;
         if life.sim == Sim::Ready {
-            life.import_stored(self).await;
+            let slot = life.primary_slot;
+            let wms = life.m.wms.clone();
+            life.import_stored(self, &wms, slot).await;
         }
         life.connect(self).await;
         if let Some(task) = life.start_ims(self, ims_tx).await {
@@ -478,14 +495,18 @@ impl Daemon<'_> {
             match event.await {
                 Event::Uim(msg) => life.on_uim(self, &mut props, msg).await,
                 Event::Nas(msg) => life.on_nas(self, &mut props, msg).await,
+                Event::Nas2(msg) => life.on_nas_secondary(self, &mut props, msg).await,
                 Event::Wds(msg) => life.on_wds(self, msg).await,
+                Event::Wds2(msg) => life.on_wds_secondary(self, msg).await,
                 Event::Wms(msg) => life.on_wms(self, msg).await,
+                Event::Wms2(msg) => life.on_wms_secondary(self, msg).await,
                 Event::Voice(msg) => life.on_voice(self, msg).await,
+                Event::Voice2(msg) => life.on_voice_secondary(self, msg).await,
                 Event::Gnss(msg) => life.on_gnss(self, msg).await,
                 Event::Ims(r) => life.on_ims(self, &mut props, r).await,
                 Event::Routes => life.follow_routes(self).await,
                 Event::Command(Command::Restart(reply)) => {
-                    if !life.calls.is_empty() {
+                    if !life.calls.is_empty() || !life.secondary_calls.is_empty() {
                         let _ = reply.try_send(Err(Error::NotReady("a call is on".into())));
                         continue;
                     }
@@ -510,6 +531,7 @@ impl Daemon<'_> {
         life.end_session().await;
         // The modem's calls went with it.
         life.update_calls(self, Vec::new()).await;
+        life.secondary_calls.clear();
         self.publish_data(if self.settings.data_enabled {
             "connecting"
         } else {
@@ -525,6 +547,58 @@ fn slot_usim(cards: &[sim::Card], slot: u8) -> Option<sim::App> {
         .get(usize::from(slot).wrapping_sub(1))
         .filter(|card| card.state == sim::CARD_PRESENT)
         .and_then(|card| card.usim().cloned())
+}
+
+/// Which physical slots should occupy the primary and secondary GW sessions.
+/// Preserves an existing valid dual-SIM mapping so switching the default data
+/// slot never tears down either standby subscription.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SimPlan {
+    primary_slot: u8,
+    secondary_slot: Option<u8>,
+}
+
+fn plan_sim_sessions(
+    cards: &[sim::Card],
+    current_primary: Option<u8>,
+    current_secondary: Option<u8>,
+    preferred_slot: u8,
+) -> Option<SimPlan> {
+    let present: Vec<u8> = cards
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.state == sim::CARD_PRESENT && c.usim().is_some())
+        .map(|(i, _)| (i + 1) as u8)
+        .collect();
+    match present.as_slice() {
+        [] => None,
+        [only] => Some(SimPlan {
+            primary_slot: *only,
+            secondary_slot: None,
+        }),
+        _ => {
+            if let (Some(p), Some(s)) = (current_primary, current_secondary)
+                && p != s
+                && present.contains(&p)
+                && present.contains(&s)
+            {
+                return Some(SimPlan {
+                    primary_slot: p,
+                    secondary_slot: Some(s),
+                });
+            }
+            let primary_slot = if present.contains(&preferred_slot) {
+                preferred_slot
+            } else {
+                present[0]
+            };
+            let secondary_slot = present.iter().copied().find(|&s| s != primary_slot);
+            Some(SimPlan {
+                primary_slot,
+                secondary_slot,
+            })
+        }
+    }
 }
 
 /// Runs `attempt` until the modem is ready for it. While the modem answers
@@ -632,7 +706,7 @@ fn call_error(e: qmi::Error) -> Error {
 }
 
 /// Puts a call that ended in the log, and announces it.
-fn log_call(d: &Daemon<'_>, t: &Tracked) {
+fn log_call_on_slot(d: &Daemon<'_>, t: &Tracked, slot: u8) {
     let outcome = match (t.call.incoming, t.connected != 0, t.declined) {
         (_, true, _) => "answered",
         (true, false, true) => "declined",
@@ -644,7 +718,7 @@ fn log_call(d: &Daemon<'_>, t: &Tracked) {
         .store
         .lock()
         .unwrap()
-        .log_call(&t.call.number, t.call.incoming, outcome, times);
+        .log_call_on_slot(&t.call.number, t.call.incoming, outcome, times, slot);
     match logged {
         Ok(id) => d.bus.call_logged(id),
         Err(e) => log(format!("logging call {}: {e}", t.call.id)),
@@ -654,6 +728,16 @@ fn log_call(d: &Daemon<'_>, t: &Tracked) {
 /// Takes the modem's list of calls: publishes Voice1.Calls, and logs each
 /// call that ended or left the list, with CallEnded.
 pub(crate) fn update_calls(d: &Daemon<'_>, calls: &mut Vec<Tracked>, listed: Vec<voice::Call>) {
+    let _ = update_calls_list(d, calls, listed, 1, &[]);
+}
+
+fn update_calls_list(
+    d: &Daemon<'_>,
+    calls: &mut Vec<Tracked>,
+    listed: Vec<voice::Call>,
+    slot: u8,
+    other_calls: &[Tracked],
+) -> Vec<Tracked> {
     let mut kept = Vec::new();
     let mut ended = Vec::new();
     for mut call in listed {
@@ -688,11 +772,14 @@ pub(crate) fn update_calls(d: &Daemon<'_>, calls: &mut Vec<Tracked>, listed: Vec
         }
     }
     *calls = kept;
-    d.bus.publish_calls(calls.iter().map(bus_call).collect());
+    let mut all: Vec<bus::Call> = calls.iter().map(bus_call).collect();
+    all.extend(other_calls.iter().map(bus_call));
+    d.bus.publish_calls(all);
     for t in &ended {
         d.bus.call_ended(&bus_call(t));
-        log_call(d, t);
+        log_call_on_slot(d, t, slot);
     }
+    ended
 }
 
 pub(crate) async fn fail_send(bus: &Bus, store: &Mutex<Store>, id: u64) {
@@ -816,6 +903,30 @@ fn forward(
             };
             let gone = matches!(event, Event::ModemGone);
             if tx.send(event).await.is_err() || gone {
+                return;
+            }
+        }
+    })
+}
+
+/// Passes a secondary subscription client's indications on; socket errors
+/// are logged without tearing down the primary modem life.
+fn forward_secondary(
+    ex: &LocalExecutor<'static>,
+    client: Rc<Client>,
+    wrap: fn(Message) -> Event,
+    tx: Sender<Event>,
+) -> Task<()> {
+    ex.spawn(async move {
+        loop {
+            let event = match client.indication().await {
+                Ok(msg) => wrap(msg),
+                Err(e) => {
+                    log(format!("DSDS secondary QMI socket: {e}"));
+                    return;
+                }
+            };
+            if tx.send(event).await.is_err() {
                 return;
             }
         }
@@ -979,19 +1090,87 @@ struct Modem {
     voice: Rc<Client>,
 }
 
+struct ServiceAddrs {
+    nas: Addr,
+    wds: Addr,
+    wms: Addr,
+    voice: Addr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SlotNet {
+    state: String,
+    technology: String,
+    signal: u8,
+    operator: String,
+    roaming: bool,
+    attached: bool,
+    pin_retries: u32,
+    shown: Option<network::Shown>,
+}
+
+impl Default for SlotNet {
+    fn default() -> Self {
+        Self {
+            state: "starting".into(),
+            technology: "none".into(),
+            signal: 0,
+            operator: String::new(),
+            roaming: false,
+            attached: false,
+            pin_retries: 0,
+            shown: None,
+        }
+    }
+}
+
+impl SlotNet {
+    fn as_bus_status(&self, slot: u8) -> bus::SimStatus {
+        (
+            slot,
+            self.state.clone(),
+            self.technology.clone(),
+            self.signal,
+            self.operator.clone(),
+            self.roaming,
+            self.attached,
+        )
+    }
+}
+
+struct Secondary {
+    slot: u8,
+    session: u8,
+    nas: Rc<Client>,
+    wms: Rc<Client>,
+    voice: Rc<Client>,
+    sim: Sim,
+    net: SlotNet,
+    _tasks: Vec<Task<()>>,
+}
+
 /// What dmail holds for one life of the modem.
 struct Life {
     m: Modem,
+    addrs: ServiceAddrs,
     netlink: Netlink,
     endpoint: data::Endpoint,
+    /// Physical slot (1-based) currently bound to `SESSION_PRIMARY_GW`.
+    primary_slot: u8,
     sim: Sim,
+    primary_net: SlotNet,
+    /// Secondary standby subscription (DSDS), opened when a second SIM is present.
+    secondary: Option<Secondary>,
+    secondary_calls: Vec<Tracked>,
+    /// Dedicated WDS client for the secondary subscription (slot 2 / mux 2).
+    wds2: Option<Rc<Client>>,
     /// Registered with packet service attached.
     attached: bool,
     /// The data port is open and framed; once per modem life.
     port_ready: bool,
     apn: Option<String>,
-    /// The packet data handle of the running session.
-    session: Option<u32>,
+    /// The packet data handle, owning slot, and netdev of the running session.
+    session: Option<(u32, u8, &'static str)>,
     retry: Duration,
     retry_at: Option<Instant>,
     /// The network refused packet service: no retries until it attaches again.
@@ -1105,45 +1284,202 @@ fn radio_changed(technology: &str, published: &str) -> bool {
 }
 
 impl Life {
-    /// Opens the primary provisioning session on the chosen slot's SIM and
-    /// reads whether it wants a PIN. A session on another slot ends first, so
-    /// SMS and data never go out on the SIM the user did not choose.
+    /// Opens provisioning sessions for all present SIMs so dual-SIM standby
+    /// keeps both cards alive simultaneously. Never deactivates an active
+    /// secondary session whose SIM is still present.
     async fn open_sim(&mut self, d: &Daemon<'_>, props: &mut ModemProps) -> Result<(), String> {
         let slot = d.settings.sim_slot;
         let status = sim::card_status(&self.m.uim)
             .await
             .map_err(qmi_error("SIM status"))?;
-        // Best effort: some modems answer Internal, and the activation
-        // below names the slot again whatever this did.
-        if status.primary.is_some_and(|s| s != slot)
-            && let Err(e) = sim::deactivate(&self.m.uim, sim::SESSION_PRIMARY_GW).await
-        {
-            log(format!("ending the SIM session: {e}"));
-        }
-        let Some(mut usim) = slot_usim(&status.cards, slot) else {
+        let Some(plan) = plan_sim_sessions(&status.cards, status.primary, status.secondary, slot)
+        else {
             self.sim = Sim::Missing;
+            self.secondary = None;
+            self.sync_modem_props(d, props);
             return Ok(());
         };
-        // A second SIM can run as subscription 2; it becomes the primary.
-        if status.secondary == Some(slot) {
-            sim::deactivate(&self.m.uim, sim::SESSION_SECONDARY_GW)
+        self.primary_slot = plan.primary_slot;
+        let mut usim = slot_usim(&status.cards, plan.primary_slot)
+            .ok_or_else(|| format!("SIM {} vanished", plan.primary_slot))?;
+        if status.primary != Some(plan.primary_slot) {
+            sim::activate_session(&self.m.uim, sim::SESSION_PRIMARY_GW, plan.primary_slot, &usim.aid)
                 .await
-                .map_err(qmi_error("ending the second SIM session"))?;
+                .map_err(qmi_error("SIM session"))?;
         }
-        sim::activate(&self.m.uim, slot, &usim.aid)
-            .await
-            .map_err(qmi_error("SIM session"))?;
         // The PIN state settles a moment after the session opens.
         for _ in 0..10 {
             if sim_state(&usim).is_some() {
                 break;
             }
             Timer::after(Duration::from_secs(1)).await;
-            usim = self.usim(slot).await?.unwrap_or(usim);
+            usim = self.usim(plan.primary_slot).await?.unwrap_or(usim);
         }
-        props.pin_retries = usim.pin1_retries.into();
+        self.primary_net.pin_retries = usim.pin1_retries.into();
         self.sim = sim_state(&usim).unwrap_or(Sim::Ready);
+        // Keep the secondary SIM provisioned and registered for DSDS standby.
+        if let Some(sec_slot) = plan.secondary_slot {
+            if let Some(mut sec_usim) = slot_usim(&status.cards, sec_slot) {
+                if status.secondary != Some(sec_slot) {
+                    if let Err(e) = sim::activate_session(
+                        &self.m.uim,
+                        sim::SESSION_SECONDARY_GW,
+                        sec_slot,
+                        &sec_usim.aid,
+                    )
+                    .await
+                    {
+                        log(format!("DSDS: secondary SIM {sec_slot} session: {e}"));
+                    }
+                }
+                for _ in 0..10 {
+                    if sim_state(&sec_usim).is_some() {
+                        break;
+                    }
+                    Timer::after(Duration::from_secs(1)).await;
+                    sec_usim = self.usim(sec_slot).await?.unwrap_or(sec_usim);
+                }
+                let sec_sim = sim_state(&sec_usim).unwrap_or(Sim::Ready);
+                let sec_retries = sec_usim.pin1_retries.into();
+                self.ensure_secondary(d, sec_slot, sec_sim, sec_retries).await;
+            }
+        } else {
+            self.secondary = None;
+        }
+        self.sync_modem_props(d, props);
         Ok(())
+    }
+
+    async fn ensure_secondary(
+        &mut self,
+        d: &Daemon<'_>,
+        slot: u8,
+        sec_sim: Sim,
+        pin_retries: u32,
+    ) {
+        if let Some(sec) = self.secondary.as_mut()
+            && sec.slot == slot
+        {
+            sec.sim = sec_sim;
+            sec.net.pin_retries = pin_retries;
+            return;
+        }
+        let open = async {
+            let nas = Client::new(self.addrs.nas).map(Rc::new).map_err(|e| format!("NAS: {e}"))?;
+            let wms = Client::new(self.addrs.wms).map(Rc::new).map_err(|e| format!("WMS: {e}"))?;
+            let voice = Client::new(self.addrs.voice).map(Rc::new).map_err(|e| format!("VOICE: {e}"))?;
+            network::bind_subscription(&nas, network::SUBSCRIPTION_SECONDARY)
+                .await
+                .map_err(|e| format!("NAS bind secondary: {e}"))?;
+            wms::bind_subscription(&wms, wms::SUBSCRIPTION_SECONDARY)
+                .await
+                .map_err(|e| format!("WMS bind secondary: {e}"))?;
+            voice::bind_subscription(&voice, voice::SUBSCRIPTION_SECONDARY)
+                .await
+                .map_err(|e| format!("VOICE bind secondary: {e}"))?;
+            network::report_changes(&nas)
+                .await
+                .map_err(|e| format!("NAS2 indications: {e}"))?;
+            wms::report_new_messages(&wms)
+                .await
+                .map_err(|e| format!("WMS2 indications: {e}"))?;
+            voice::report_calls(&voice)
+                .await
+                .map_err(|e| format!("VOICE2 indications: {e}"))?;
+            Ok::<_, String>((nas, wms, voice))
+        };
+        let (nas, wms, voice) = match open.await {
+            Ok(clients) => clients,
+            Err(e) => {
+                log(format!("DSDS: secondary SIM {slot} standby unavailable: {e}"));
+                return;
+            }
+        };
+        let want = network::wanted_voice_preference(false);
+        if let Err(e) = network::set_voice_preference(&nas, &want).await {
+            log(format!("DSDS: secondary voice preference: {e}"));
+        }
+        let tasks = vec![
+            forward_secondary(d.ex, nas.clone(), Event::Nas2, self.events.clone()),
+            forward_secondary(d.ex, wms.clone(), Event::Wms2, self.events.clone()),
+            forward_secondary(d.ex, voice.clone(), Event::Voice2, self.events.clone()),
+        ];
+        let mut net = SlotNet::default();
+        net.pin_retries = pin_retries;
+        self.secondary = Some(Secondary {
+            slot,
+            session: sim::SESSION_SECONDARY_GW,
+            nas,
+            wms,
+            voice,
+            sim: sec_sim,
+            net,
+            _tasks: tasks,
+        });
+        log(format!("DSDS: secondary SIM {slot} bound for standby"));
+        if sec_sim == Sim::Ready {
+            if let Some(ref sec) = self.secondary {
+                let wms = sec.wms.clone();
+                let sec_slot = sec.slot;
+                self.import_stored(d, &wms, sec_slot).await;
+                if let Ok(calls) = voice::calls(&sec.voice).await {
+                    self.update_calls_secondary(d, calls).await;
+                }
+            }
+        }
+    }
+
+    /// Returns whether `d.settings.sim_slot` currently targets the secondary
+    /// standby subscription.
+    fn selected_is_secondary(&self, d: &Daemon<'_>) -> bool {
+        self
+            .secondary
+            .as_ref()
+            .is_some_and(|sec| sec.slot == d.settings.sim_slot)
+    }
+
+    fn selected_ready(&self, d: &Daemon<'_>) -> bool {
+        if self.selected_is_secondary(d) {
+            self.secondary.as_ref().is_some_and(|s| s.sim == Sim::Ready)
+        } else {
+            self.sim == Sim::Ready
+        }
+    }
+
+    fn selected_attached(&self, d: &Daemon<'_>) -> bool {
+        if self.selected_is_secondary(d) {
+            self.secondary.as_ref().is_some_and(|s| s.net.attached)
+        } else {
+            self.attached
+        }
+    }
+
+    /// Mirrors the selected slot onto the legacy scalar `Modem1` fields while
+    /// publishing all active slots in `Modem1.SimStates`.
+    fn sync_modem_props(&self, d: &Daemon<'_>, props: &mut ModemProps) {
+        props.radio_powered = d.settings.radio_enabled;
+        props.sim_slot = d.settings.sim_slot;
+        let mut states = vec![self.primary_net.as_bus_status(self.primary_slot)];
+        if let Some(ref sec) = self.secondary {
+            states.push(sec.net.as_bus_status(sec.slot));
+        }
+        states.sort_by_key(|s| s.0);
+        props.sim_states = states;
+        let active = if self.selected_is_secondary(d) {
+            self.secondary.as_ref().map(|s| &s.net)
+        } else {
+            Some(&self.primary_net)
+        };
+        if let Some(net) = active {
+            props.state = net.state.clone();
+            props.technology = net.technology.clone();
+            props.signal = net.signal;
+            props.operator = net.operator.clone();
+            props.roaming = net.roaming;
+            props.attached = net.attached;
+            props.pin_retries = net.pin_retries;
+        }
+        d.publish_modem(props);
     }
 
     /// The usim on the SIM in `slot` (1-based), if there is one.
@@ -1164,7 +1500,7 @@ impl Life {
             Ok(status) => status,
             Err(e) => return log(format!("SIM status: {e}")),
         };
-        let usim = slot_usim(&status.cards, d.settings.sim_slot);
+        let usim = slot_usim(&status.cards, self.primary_slot);
         let was = self.sim;
         let now = match &usim {
             None => Sim::Missing,
@@ -1176,20 +1512,53 @@ impl Life {
                 self.sim
             }
             Some(usim) => {
-                props.pin_retries = usim.pin1_retries.into();
+                self.primary_net.pin_retries = usim.pin1_retries.into();
                 sim_state(usim).unwrap_or(was)
             }
         };
         self.sim = now;
+        // Also update secondary slot state without tearing down primary.
+        if let Some(sec_slot) = self.secondary.as_ref().map(|s| s.slot) {
+            match slot_usim(&status.cards, sec_slot) {
+                None => {
+                    self.secondary = None;
+                    if self.session.is_some_and(|(_, slot, _)| slot == sec_slot) {
+                        self.end_session().await;
+                    }
+                }
+                Some(sec_usim) => {
+                    if let Some(sec) = self.secondary.as_mut() {
+                        sec.net.pin_retries = sec_usim.pin1_retries.into();
+                        let sec_was = sec.sim;
+                        sec.sim = sim_state(&sec_usim).unwrap_or(sec_was);
+                        if sec.sim == Sim::Ready && sec_was != Sim::Ready {
+                            let wms = sec.wms.clone();
+                            self.import_stored(d, &wms, sec_slot).await;
+                            self.refresh_secondary_network(d, props).await;
+                        }
+                    }
+                }
+            }
+        } else if plan_sim_sessions(&status.cards, status.primary, status.secondary, d.settings.sim_slot)
+            .and_then(|p| p.secondary_slot)
+            .is_some()
+        {
+            if let Err(e) = self.open_sim(d, props).await {
+                log(e);
+            }
+            self.refresh_secondary_network(d, props).await;
+        }
         if now == was {
-            d.publish_modem(props);
+            self.sync_modem_props(d, props);
             return;
         }
         if now == Sim::Ready {
             self.sim_ready(d, props).await;
         } else {
             props.number.clear();
-            self.end_session().await;
+            if !self.selected_is_secondary(d) {
+                self.end_session().await;
+            }
             self.refresh_network(d, props).await;
             self.connect(d).await;
         }
@@ -1199,7 +1568,9 @@ impl Life {
     async fn sim_ready(&mut self, d: &Daemon<'_>, props: &mut ModemProps) {
         self.read_number(props).await;
         self.refresh_network(d, props).await;
-        self.import_stored(d).await;
+        let slot = self.primary_slot;
+        let wms = self.m.wms.clone();
+        self.import_stored(d, &wms, slot).await;
         self.connect(d).await;
     }
 
@@ -1219,15 +1590,16 @@ impl Life {
     async fn refresh_network(&mut self, d: &Daemon<'_>, props: &mut ModemProps) {
         props.radio_powered = d.settings.radio_enabled;
         if !d.settings.radio_enabled {
-            props.state = "off".into();
-            props.technology = "none".into();
-            props.signal = 0;
-            props.operator.clear();
-            props.roaming = false;
-            props.attached = false;
+            self.primary_net.state = "off".into();
+            self.primary_net.technology = "none".into();
+            self.primary_net.signal = 0;
+            self.primary_net.operator.clear();
+            self.primary_net.roaming = false;
+            self.primary_net.attached = false;
+            self.primary_net.shown = None;
             self.attached = false;
             self.shown = None;
-            d.publish_modem(props);
+            self.sync_modem_props(d, props);
             return;
         }
         match network::serving(&self.m.nas).await {
@@ -1240,15 +1612,19 @@ impl Life {
                     }
                 };
                 let technology = shown.technology.as_str();
-                let was = (props.state.clone(), props.technology.clone(), self.attached);
-                let radio_changed = radio_changed(technology, &props.technology);
-                props.technology = technology.into();
-                props.operator = match &s.plmn {
+                let was = (
+                    self.primary_net.state.clone(),
+                    self.primary_net.technology.clone(),
+                    self.attached,
+                );
+                let radio_changed = radio_changed(technology, &self.primary_net.technology);
+                self.primary_net.technology = technology.into();
+                self.primary_net.operator = match &s.plmn {
                     Some((_, _, name)) if s.registered() => name.clone(),
                     _ => String::new(),
                 };
-                props.roaming = s.registered() && s.roaming.unwrap_or(false);
-                props.state = match self.sim {
+                self.primary_net.roaming = s.registered() && s.roaming.unwrap_or(false);
+                self.primary_net.state = match self.sim {
                     Sim::Missing => "no-sim",
                     Sim::Locked => "locked",
                     Sim::Ready if s.registered() => "registered",
@@ -1263,15 +1639,20 @@ impl Life {
                     self.retry_at = Some(Instant::now());
                 }
                 self.attached = attached;
-                props.attached = attached;
-                if was != (props.state.clone(), technology.into(), attached)
+                self.primary_net.attached = attached;
+                if was != (self.primary_net.state.clone(), technology.into(), attached)
                     || self.shown.is_some_and(|old| old != shown)
                 {
-                    log(network::log_line(&props.state, attached, &s, shown));
+                    log(format!(
+                        "sim {}: {}",
+                        self.primary_slot,
+                        network::log_line(&self.primary_net.state, attached, &s, shown)
+                    ));
                 }
                 self.shown = Some(shown);
+                self.primary_net.shown = Some(shown);
                 if radio_changed {
-                    props.signal = match network::signal(&self.m.nas).await {
+                    self.primary_net.signal = match network::signal(&self.m.nas).await {
                         Ok(signal) => signal.unwrap_or(0),
                         Err(e) => {
                             log(format!("signal: {e}"));
@@ -1282,7 +1663,101 @@ impl Life {
             }
             Err(e) => log(format!("serving system: {e}")),
         }
-        d.publish_modem(props);
+        self.sync_modem_props(d, props);
+    }
+
+    async fn refresh_secondary_network(&mut self, d: &Daemon<'_>, props: &mut ModemProps) {
+        if self.secondary.is_none() {
+            return;
+        }
+        let is_selected = self.selected_is_secondary(d);
+        let mut newly_attached = false;
+        if !d.settings.radio_enabled {
+            if let Some(ref mut sec) = self.secondary {
+                sec.net.state = "off".into();
+                sec.net.technology = "none".into();
+                sec.net.signal = 0;
+                sec.net.operator.clear();
+                sec.net.roaming = false;
+                sec.net.attached = false;
+                sec.net.shown = None;
+            }
+            self.sync_modem_props(d, props);
+            return;
+        }
+        let (nas, slot, sec_sim) = {
+            let sec = self.secondary.as_ref().unwrap();
+            (sec.nas.clone(), sec.slot, sec.sim)
+        };
+        match network::serving(&nas).await {
+            Ok(s) => {
+                let shown = match network::shown_network(&nas, &s).await {
+                    Ok(shown) => shown,
+                    Err(e) => {
+                        log(format!("DSDS sim {slot} system info: {e}"));
+                        network::shown_from(&s, None)
+                    }
+                };
+                let technology = shown.technology.as_str();
+                let (radio_changed, was) = {
+                    let sec = self.secondary.as_ref().unwrap();
+                    (
+                        radio_changed(technology, &sec.net.technology),
+                        (sec.net.state.clone(), sec.net.technology.clone(), sec.net.attached),
+                    )
+                };
+                let next_signal = if radio_changed {
+                    Some(match network::signal(&nas).await {
+                        Ok(signal) => signal.unwrap_or(0),
+                        Err(e) => {
+                            log(format!("DSDS sim {slot} signal: {e}"));
+                            0
+                        }
+                    })
+                } else {
+                    None
+                };
+                let sec = self.secondary.as_mut().unwrap();
+                sec.net.technology = technology.into();
+                sec.net.operator = match &s.plmn {
+                    Some((_, _, name)) if s.registered() => name.clone(),
+                    _ => String::new(),
+                };
+                sec.net.roaming = s.registered() && s.roaming.unwrap_or(false);
+                sec.net.state = match sec_sim {
+                    Sim::Missing => "no-sim",
+                    Sim::Locked => "locked",
+                    Sim::Ready if s.registered() => "registered",
+                    Sim::Ready => "searching",
+                }
+                .into();
+                let attached = s.registered() && s.packet_attached();
+                if attached && !sec.net.attached && is_selected {
+                    newly_attached = true;
+                }
+                sec.net.attached = attached;
+                if was != (sec.net.state.clone(), technology.into(), attached)
+                    || sec.net.shown.is_some_and(|old| old != shown)
+                {
+                    log(format!(
+                        "sim {}: {}",
+                        slot,
+                        network::log_line(&sec.net.state, attached, &s, shown)
+                    ));
+                }
+                sec.net.shown = Some(shown);
+                if let Some(signal) = next_signal {
+                    sec.net.signal = signal;
+                }
+            }
+            Err(e) => log(format!("DSDS sim {slot} serving system: {e}")),
+        }
+        if newly_attached {
+            self.refused = false;
+            self.retry = FIRST_RETRY;
+            self.retry_at = Some(Instant::now());
+        }
+        self.sync_modem_props(d, props);
     }
 
     async fn on_nas(&mut self, d: &Daemon<'_>, props: &mut ModemProps, msg: Message) {
@@ -1314,15 +1789,65 @@ impl Life {
                 if !d.settings.radio_enabled {
                     return;
                 }
-                if let Some(signal) = network::parse_signal(&msg).filter(|&s| s != props.signal) {
-                    props.signal = signal;
-                    d.publish_modem(props);
+                if let Some(signal) = network::parse_signal(&msg).filter(|&s| s != self.primary_net.signal) {
+                    self.primary_net.signal = signal;
+                    self.sync_modem_props(d, props);
                 }
             }
             network::SERVING_SYSTEM | network::SYSTEM_INFO_IND => {
                 self.refresh_network(d, props).await;
             }
             network::SELECTION_PREFERENCE => self.hold_voice_preference().await,
+            _ => {}
+        }
+    }
+
+    async fn on_nas_secondary(&mut self, d: &Daemon<'_>, props: &mut ModemProps, msg: Message) {
+        match msg.id {
+            network::NETWORK_REJECT => {
+                let Some(r) = network::parse_reject(&msg) else {
+                    return;
+                };
+                let slot = self.secondary.as_ref().map_or(2, |s| s.slot);
+                log(format!(
+                    "sim {slot} network reject: radio {} domain {} cause {} ({})",
+                    r.radio,
+                    r.domain,
+                    r.cause,
+                    r.cause_name()
+                ));
+                if self.selected_is_secondary(d) {
+                    props.last_reject = (r.to_string(), now());
+                    d.publish_modem(props);
+                    if r.domain >= 2 && PS_REFUSED.contains(&r.cause) {
+                        self.refused = true;
+                        self.retry_at = None;
+                        if d.settings.data_enabled && self.session.is_none() {
+                            d.publish_data("failed");
+                        }
+                    }
+                }
+            }
+            network::SIGNAL_INFO_IND => {
+                if !d.settings.radio_enabled {
+                    return;
+                }
+                if let Some(signal) = network::parse_signal(&msg) {
+                    let mut changed = false;
+                    if let Some(ref mut sec) = self.secondary
+                        && signal != sec.net.signal
+                    {
+                        sec.net.signal = signal;
+                        changed = true;
+                    }
+                    if changed {
+                        self.sync_modem_props(d, props);
+                    }
+                }
+            }
+            network::SERVING_SYSTEM | network::SYSTEM_INFO_IND => {
+                self.refresh_secondary_network(d, props).await;
+            }
             _ => {}
         }
     }
@@ -1388,14 +1913,43 @@ impl Life {
         }
     }
 
+    async fn on_voice_secondary(&mut self, d: &Daemon<'_>, msg: Message) {
+        if msg.id == voice::ALL_CALL_STATUS_IND {
+            self.update_calls_secondary(d, voice::parse_status(&msg)).await;
+        }
+    }
+
     async fn update_calls(&mut self, d: &Daemon<'_>, listed: Vec<voice::Call>) {
-        update_calls(d, &mut self.calls, listed);
+        update_calls_list(d, &mut self.calls, listed, self.primary_slot, &self.secondary_calls);
+    }
+
+    async fn update_calls_secondary(&mut self, d: &Daemon<'_>, listed: Vec<voice::Call>) {
+        let slot = self.secondary.as_ref().map_or(2, |s| s.slot);
+        update_calls_list(d, &mut self.secondary_calls, listed, slot, &self.calls);
     }
 
     async fn on_wds(&mut self, d: &Daemon<'_>, msg: Message) {
-        if msg.id != data::WDS_PACKET_SERVICE_STATUS || self.session.is_none() {
+        if msg.id != data::WDS_PACKET_SERVICE_STATUS
+            || !self.session.is_some_and(|(_, slot, _)| slot == self.primary_slot)
+        {
             return;
         }
+        self.handle_wds_status(d, msg).await;
+    }
+
+    async fn on_wds_secondary(&mut self, d: &Daemon<'_>, msg: Message) {
+        let Some(sec_slot) = self.secondary.as_ref().map(|s| s.slot) else {
+            return;
+        };
+        if msg.id != data::WDS_PACKET_SERVICE_STATUS
+            || !self.session.is_some_and(|(_, slot, _)| slot == sec_slot)
+        {
+            return;
+        }
+        self.handle_wds_status(d, msg).await;
+    }
+
+    async fn handle_wds_status(&mut self, d: &Daemon<'_>, msg: Message) {
         if let Some((data::Status::Disconnected, why)) = data::parse_status(&msg) {
             // The end of a session dmail stopped itself can come in after
             // the next one started.
@@ -1403,8 +1957,10 @@ impl Life {
                 return;
             }
             log(format!("the network ended the data session: {why}"));
-            self.session = None;
-            self.drop_link();
+            let link = self.session.take().map(|(_, _, l)| l);
+            if let Some(link) = link {
+                self.drop_link(link);
+            }
             d.update_data(|p| {
                 p.drops += 1;
                 p.last_failure = (format!("The network ended it: {why}"), now());
@@ -1439,7 +1995,7 @@ impl Life {
             return;
         }
         d.publish_data("connecting");
-        if self.sim != Sim::Ready || !self.attached {
+        if !self.selected_ready(d) || !self.selected_attached(d) {
             return;
         }
         self.retry_at = None;
@@ -1448,9 +2004,10 @@ impl Life {
             Ok(s) => {
                 self.retry = FIRST_RETRY;
                 let apn = self.apn.clone().unwrap_or_default();
+                let link = self.session.map_or("rmnet_data0", |(_, _, l)| l);
                 d.update_data(|p| {
                     p.state = "connected".into();
-                    p.interface = LINK.into();
+                    p.interface = link.into();
                     p.apn = apn;
                     p.address = format!("{}/{}", s.address, s.prefix);
                     p.dns = s.dns.iter().map(ToString::to_string).collect();
@@ -1459,7 +2016,7 @@ impl Life {
                 });
                 self.dns = s.dns;
                 self.dns_default = None;
-                if let Ok(index) = netlink::index(LINK)
+                if let Ok(index) = netlink::index(link)
                     && let Err(e) = resolved::set_link(
                         d.bus.connection(),
                         index,
@@ -1489,53 +2046,74 @@ impl Life {
     async fn start_session(&mut self, d: &Daemon<'_>) -> Result<data::Settings, String> {
         let cfg = &d.device.data;
         self.open_port(d).await?;
+        let slot = d.settings.sim_slot;
+        let is_sec = self.selected_is_secondary(d);
+        let (link, mux_id, subscription) = data::data_path_for_slot(if is_sec { 2 } else { 1 });
         let apn = match &self.apn {
             Some(apn) => apn.clone(),
             None => {
-                let apn = self.pick_apn().await;
+                let apn = self.pick_apn(is_sec).await;
                 log(format!("APN {apn:?}"));
                 self.apn.insert(apn).clone()
             }
         };
 
-        let net = |e: std::io::Error| format!("{LINK}: {e}");
+        let net = |e: std::io::Error| format!("{link}: {e}");
         // The link is dmail's alone: whatever is left of it is stale.
-        self.drop_link();
+        self.drop_link(link);
         self.netlink
-            .add_rmnet(&cfg.ipa_netdev, LINK, MUX_ID.into(), netlink::RMNET_FLAGS)
+            .add_rmnet(&cfg.ipa_netdev, link, mux_id.into(), netlink::RMNET_FLAGS)
             .map_err(net)?;
 
-        data::bind_mux(&self.m.wds, self.endpoint, MUX_ID)
+        let wds = if is_sec {
+            if self.wds2.is_none() {
+                let client = Client::new(self.addrs.wds)
+                    .map(Rc::new)
+                    .map_err(|e| format!("WDS2 client: {e}"))?;
+                self._tasks.push(forward_secondary(
+                    d.ex,
+                    client.clone(),
+                    Event::Wds2,
+                    self.events.clone(),
+                ));
+                self.wds2 = Some(client);
+            }
+            self.wds2.as_ref().unwrap().clone()
+        } else {
+            self.m.wds.clone()
+        };
+        data::bind_mux(&wds, self.endpoint, mux_id)
             .await
             .map_err(qmi_error("binding the mux"))?;
-        data::bind_subscription(&self.m.wds, data::SUBSCRIPTION_PRIMARY)
+        data::bind_subscription(&wds, subscription)
             .await
             .map_err(qmi_error("binding the subscription"))?;
-        data::prefer_ipv4(&self.m.wds)
+        data::prefer_ipv4(&wds)
             .await
             .map_err(qmi_error("IP family"))?;
-        let started = data::start(&self.m.wds, &apn)
+        let started = data::start(&wds, &apn)
             .await
             .map_err(qmi_error("starting"))?;
-        self.session = Some(match started {
+        let handle = match started {
             (Ok(handle), _) => handle,
             (Err(e), why) => return Err(format!("refused: {e}, {why:?}")),
-        });
-        let mut s = data::settings(&self.m.wds)
+        };
+        self.session = Some((handle, slot, link));
+        let mut s = data::settings(&wds)
             .await
             .map_err(qmi_error("settings"))?;
         let mtu = s.mtu.unwrap_or(cfg.mtu_max).min(cfg.mtu_max);
         s.mtu = Some(mtu);
-        self.netlink.set_up(LINK, Some(mtu)).map_err(net)?;
+        self.netlink.set_up(link, Some(mtu)).map_err(net)?;
         self.netlink
-            .add_address(LINK, s.address, s.prefix)
+            .add_address(link, s.address, s.prefix)
             .map_err(net)?;
         self.netlink
-            .add_default_route(LINK, ROUTE_METRIC)
+            .add_default_route(link, ROUTE_METRIC)
             .map_err(net)?;
         let dns: Vec<_> = s.dns.iter().map(ToString::to_string).collect();
         log(format!(
-            "data session up on {apn:?}, mtu {mtu}, dns {}",
+            "data session up on sim {slot} ({link} mux {mux_id}) {apn:?}, mtu {mtu}, dns {}",
             dns.join(" ")
         ));
         Ok(s)
@@ -1570,10 +2148,13 @@ impl Life {
     /// while the session's default route is the best one, so lookups on
     /// Wi-Fi never wake the modem.
     async fn follow_routes(&mut self, d: &Daemon<'_>) {
-        if self.session.is_none() || self.dns.is_empty() {
+        let Some((_, _, link)) = self.session else {
+            return;
+        };
+        if self.dns.is_empty() {
             return;
         }
-        let Ok(index) = netlink::index(LINK) else {
+        let Ok(index) = netlink::index(link) else {
             return;
         };
         let routes = match self.netlink.default_routes() {
@@ -1601,20 +2182,29 @@ impl Life {
 
     /// The device's override, else the provider database for the SIM's home
     /// network and provider name, else the modem's default.
-    async fn pick_apn(&self) -> String {
+    async fn pick_apn(&self, secondary: bool) -> String {
         match config::apn_override(Path::new(config::APN_FILE)) {
             Ok(Some(apn)) => return apn,
             Ok(None) => {}
             Err(e) => log(e),
         }
-        let spn = match sim::service_provider_name(&self.m.uim).await {
+        let (uim_session, nas) = if secondary {
+            if let Some(ref sec) = self.secondary {
+                (sec.session, &*sec.nas)
+            } else {
+                (sim::SESSION_PRIMARY_GW, &*self.m.nas)
+            }
+        } else {
+            (sim::SESSION_PRIMARY_GW, &*self.m.nas)
+        };
+        let spn = match sim::service_provider_name_for(&self.m.uim, uim_session).await {
             Ok(spn) => spn,
             Err(e) => {
                 log(format!("SIM provider name: {e}"));
                 None
             }
         };
-        match network::home_network(&self.m.nas).await {
+        match network::home_network(nas).await {
             Ok(Some((mcc, mnc))) => {
                 log(format!("home network {mcc} {mnc}, SIM provider {spn:?}"));
                 apn::lookup(mcc, mnc, spn.as_deref()).unwrap_or_default()
@@ -1632,19 +2222,26 @@ impl Life {
         self.retry_at = None;
         self.dns.clear();
         self.dns_default = None;
-        if let Some(handle) = self.session.take()
-            && let Err(e) = data::stop(&self.m.wds, handle).await
-        {
-            log(format!("stopping the data session: {e}"));
+        if let Some((handle, slot, link)) = self.session.take() {
+            let wds = if slot != self.primary_slot {
+                self.wds2.as_deref().unwrap_or(&self.m.wds)
+            } else {
+                &self.m.wds
+            };
+            if let Err(e) = data::stop(wds, handle).await {
+                log(format!("stopping the data session: {e}"));
+            }
+            self.drop_link(link);
+        } else {
+            self.drop_link("rmnet_data0");
         }
-        self.drop_link();
     }
 
-    fn drop_link(&self) {
-        if netlink::index(LINK).is_ok()
-            && let Err(e) = self.netlink.delete_link(LINK)
+    fn drop_link(&self, link: &str) {
+        if netlink::index(link).is_ok()
+            && let Err(e) = self.netlink.delete_link(link)
         {
-            log(format!("removing {LINK}: {e}"));
+            log(format!("removing {link}: {e}"));
         }
     }
 
@@ -1701,7 +2298,7 @@ impl Life {
                     let _ = reply.try_send(Err(Error::NotReady("the radio is off".into())));
                     return;
                 }
-                if !self.calls.is_empty() {
+                if !self.calls.is_empty() || !self.secondary_calls.is_empty() {
                     let _ = reply.try_send(Err(Error::NotReady("a call is on".into())));
                     return;
                 }
@@ -1732,11 +2329,17 @@ impl Life {
                 d.set_delivery_reports(enabled, reply).await;
             }
             Command::Dial(number, reply) => {
-                let id = voice::dial(&self.m.voice, &number).await;
+                let voice = if self.selected_is_secondary(d) {
+                    self.secondary.as_ref().map_or(&self.m.voice, |s| &s.voice)
+                } else {
+                    &self.m.voice
+                };
+                let id = voice::dial(voice, &number).await;
                 let _ = reply.try_send(id.map_err(call_error));
             }
             Command::Answer(id, reply) => {
-                let done = voice::answer(&self.m.voice, id).await;
+                let voice = self.voice_for_call(id);
+                let done = voice::answer(voice, id).await;
                 let _ = reply.try_send(done.map_err(call_error));
             }
             Command::Hangup(id, reply) => {
@@ -1745,17 +2348,27 @@ impl Life {
                     t.call.id == id
                         && matches!(t.call.state, voice::State::Incoming | voice::State::Waiting)
                 };
-                let declined = match self.calls.iter_mut().find(ringing) {
+                let in_sec = self.calls.iter().all(|t| t.call.id != id)
+                    && self.secondary_calls.iter().any(|t| t.call.id == id);
+                let list = if in_sec { &mut self.secondary_calls } else { &mut self.calls };
+                let declined = match list.iter_mut().find(ringing) {
                     Some(t) => {
                         t.declined = true;
                         true
                     }
                     None => false,
                 };
-                let done = voice::end(&self.m.voice, id).await;
+                let voice = if in_sec {
+                    self.secondary.as_ref().map_or(&self.m.voice, |s| &s.voice)
+                } else {
+                    &self.m.voice
+                };
+                let done = voice::end(voice, id).await;
                 if declined
                     && done.is_err()
-                    && let Some(t) = self.calls.iter_mut().find(|t| t.call.id == id)
+                    && let Some(t) = (if in_sec { &mut self.secondary_calls } else { &mut self.calls })
+                        .iter_mut()
+                        .find(|t| t.call.id == id)
                 {
                     t.declined = false;
                 }
@@ -1781,19 +2394,25 @@ impl Life {
                 }
             }
             Command::Hold(id, hold, reply) => {
-                let states: Vec<_> = self
-                    .calls
+                let in_sec = self.calls.iter().all(|t| t.call.id != id)
+                    && self.secondary_calls.iter().any(|t| t.call.id == id);
+                let states: Vec<_> = (if in_sec { &self.secondary_calls } else { &self.calls })
                     .iter()
                     .map(|t| (t.call.id, t.call.state))
                     .collect();
+                let voice = if in_sec {
+                    self.secondary.as_ref().map_or(&self.m.voice, |s| &s.voice)
+                } else {
+                    &self.m.voice
+                };
                 let done = match voice::can_switch_hold(&states, id, hold) {
-                    Ok(()) => voice::switch_hold(&self.m.voice).await.map_err(call_error),
+                    Ok(()) => voice::switch_hold(voice).await.map_err(call_error),
                     Err(e) => Err(e),
                 };
                 let _ = reply.try_send(done);
             }
             Command::SendDtmf(id, digits, reply) => {
-                let client = self.m.voice.clone();
+                let client = self.voice_for_call(id).clone();
                 d.ex.spawn(async move {
                     let done = voice::dtmf(&client, id, &digits).await;
                     let _ = reply.try_send(done.map_err(call_error));
@@ -1802,10 +2421,16 @@ impl Life {
             }
             Command::Send(id) => {
                 let report = d.settings.delivery_reports;
+                let wms = if self.selected_is_secondary(d) {
+                    self.secondary.as_ref().map_or(&self.m.wms, |s| &s.wms)
+                } else {
+                    &self.m.wms
+                }
+                .clone();
                 let task = send(
                     d.bus.clone(),
                     d.store.clone(),
-                    self.m.wms.clone(),
+                    wms,
                     id,
                     report,
                 );
@@ -1838,8 +2463,22 @@ impl Life {
             props.attached = false;
             props.ims = "off".into();
             self.attached = false;
+            self.primary_net.attached = false;
+            self.primary_net.state = "off".into();
+            self.primary_net.technology = "none".into();
+            self.primary_net.signal = 0;
+            self.primary_net.operator.clear();
+            self.primary_net.roaming = false;
+            if let Some(ref mut sec) = self.secondary {
+                sec.net.attached = false;
+                sec.net.state = "off".into();
+                sec.net.technology = "none".into();
+                sec.net.signal = 0;
+                sec.net.operator.clear();
+                sec.net.roaming = false;
+            }
             self.ims = Registration::Off;
-            d.publish_modem(props);
+            self.sync_modem_props(d, props);
         } else {
             log("turning cellular radio on");
             modem::set_online(&self.m.dms).await.map_err(failed)?;
@@ -1870,24 +2509,32 @@ impl Life {
 
     /// Moves SMS and data to the SIM in the newly chosen slot.
     async fn switch_sim(&mut self, d: &Daemon<'_>, props: &mut ModemProps) {
-        log(format!("moving to the SIM in slot {}", d.settings.sim_slot));
+        log(format!(
+            "switching default data/SMS/voice slot to sim {} (keeping both standby sessions alive)",
+            d.settings.sim_slot
+        ));
         self.end_session().await;
         // A refusal was the old SIM's; packet service stays attached through
         // the switch, so nothing else would clear it.
         self.refused = false;
         self.retry = FIRST_RETRY;
         self.apn = None;
-        self.sim = Sim::Missing;
-        props.number.clear();
         if let Err(e) = self.open_sim(d, props).await {
             log(e);
         }
-        if self.sim == Sim::Ready {
-            self.sim_ready(d, props).await;
-        } else {
-            self.refresh_network(d, props).await;
-            self.connect(d).await;
+        self.refresh_network(d, props).await;
+        self.refresh_secondary_network(d, props).await;
+        self.connect(d).await;
+    }
+
+    fn voice_for_call(&self, id: u8) -> &Rc<Client> {
+        if self.calls.iter().all(|t| t.call.id != id)
+            && self.secondary_calls.iter().any(|t| t.call.id == id)
+            && let Some(ref sec) = self.secondary
+        {
+            return &sec.voice;
         }
+        &self.m.voice
     }
 
     /// One PIN attempt. The PIN goes no further than the modem. Publishes
@@ -1915,6 +2562,20 @@ impl Life {
     }
 
     async fn on_wms(&mut self, d: &Daemon<'_>, msg: Message) {
+        let wms = self.m.wms.clone();
+        self.handle_wms(d, &wms, self.primary_slot, msg).await;
+    }
+
+    async fn on_wms_secondary(&mut self, d: &Daemon<'_>, msg: Message) {
+        let Some(ref sec) = self.secondary else {
+            return;
+        };
+        let wms = sec.wms.clone();
+        let slot = sec.slot;
+        self.handle_wms(d, &wms, slot, msg).await;
+    }
+
+    async fn handle_wms(&self, d: &Daemon<'_>, wms: &Client, slot: u8, msg: Message) {
         if msg.id != wms::EVENT_REPORT {
             return;
         }
@@ -1930,16 +2591,16 @@ impl Life {
                     // Stored before the ack: if dmail dies in between, the
                     // network sends it again and the store ignores the copy.
                     if format == FORMAT_GW_PP {
-                        receive(d, &tpdu, true).await;
+                        receive_on_slot(d, &tpdu, true, slot).await;
                     } else {
                         log(format!("ignoring an SMS in format {format}"));
                     }
-                    if ack && let Err(e) = wms::ack(&self.m.wms, transaction, on_ims).await {
+                    if ack && let Err(e) = wms::ack(wms, transaction, on_ims).await {
                         log(format!("SMS ack: {e}"));
                     }
                 }
                 wms::Incoming::Stored { storage, index } => {
-                    self.read_stored(d, storage, index, true).await;
+                    self.read_stored(d, wms, slot, storage, index, true).await;
                 }
             }
         }
@@ -1947,10 +2608,18 @@ impl Life {
 
     /// Reads one message the modem stored. It stays where it is: the store
     /// ignores a PDU it already has.
-    async fn read_stored(&self, d: &Daemon<'_>, storage: u8, index: u32, announce: bool) {
-        match wms::raw_read(&self.m.wms, storage, index).await {
+    async fn read_stored(
+        &self,
+        d: &Daemon<'_>,
+        wms: &Client,
+        slot: u8,
+        storage: u8,
+        index: u32,
+        announce: bool,
+    ) {
+        match wms::raw_read(wms, storage, index).await {
             Ok((_, raw)) => match pdu::skip_smsc(&raw) {
-                Ok(tpdu) => receive(d, tpdu, announce).await,
+                Ok(tpdu) => receive_on_slot(d, tpdu, announce, slot).await,
                 Err(e) => log(format!("stored SMS {storage}/{index}: {e}")),
             },
             Err(e) => log(format!("reading stored SMS {storage}/{index}: {e}")),
@@ -1959,8 +2628,7 @@ impl Life {
 
     /// Takes in what the SIM and the modem stored while dmail was not
     /// listening, without announcing it.
-    async fn import_stored(&self, d: &Daemon<'_>) {
-        let client = &*self.m.wms;
+    async fn import_stored(&self, d: &Daemon<'_>, client: &Client, slot: u8) {
         for storage in [0, 1] {
             // The SIM's storage answers a while after the SIM opens.
             let list = move || async move {
@@ -1971,7 +2639,7 @@ impl Life {
             match when_ready(list).await {
                 Ok(indexes) => {
                     for index in indexes {
-                        self.read_stored(d, storage, index, false).await;
+                        self.read_stored(d, client, slot, storage, index, false).await;
                     }
                 }
                 Err((step, e)) => log(format!("{step} in {storage}: {e}")),
@@ -1983,6 +2651,10 @@ impl Life {
 /// Decodes and stores one received TPDU: a message, announcing finished
 /// ones, or a status report.
 pub(crate) async fn receive(d: &Daemon<'_>, tpdu: &[u8], announce: bool) {
+    receive_on_slot(d, tpdu, announce, 1).await;
+}
+
+pub(crate) async fn receive_on_slot(d: &Daemon<'_>, tpdu: &[u8], announce: bool, slot: u8) {
     let m = match pdu::decode(tpdu) {
         Ok(pdu::Tpdu::Deliver(m)) => m,
         Ok(pdu::Tpdu::StatusReport(r)) => return settle(d, &r).await,
@@ -1995,7 +2667,7 @@ pub(crate) async fn receive(d: &Daemon<'_>, tpdu: &[u8], announce: bool) {
     let now = now();
     let done = {
         let mut store = d.store.lock().unwrap();
-        store.receive(tpdu, &m, now).and_then(|done| {
+        store.receive_on_slot(tpdu, &m, now, slot).and_then(|done| {
             let stale = store.flush_stale_parts(now)?;
             Ok(done.into_iter().chain(stale).collect::<Vec<_>>())
         })
@@ -2535,5 +3207,54 @@ mod tests {
             voice,
             t0 + Duration::from_millis(100)
         ));
+    }
+
+    #[test]
+    fn sim_plan_preserves_dual_sim_standby_when_switching_preferred_slot() {
+        let present_card = sim::Card {
+            state: sim::CARD_PRESENT,
+            error: 0,
+            apps: vec![sim::App {
+                kind: sim::APP_USIM,
+                state: sim::APP_READY,
+                perso_state: 0,
+                perso_feature: 0,
+                aid: vec![0xa0, 0x00, 0x87],
+                pin1: sim::Pin::Disabled,
+                pin1_retries: 3,
+                puk1_retries: 10,
+            }],
+        };
+        let empty_card = sim::Card {
+            state: 0,
+            error: 3,
+            apps: Vec::new(),
+        };
+        let both = [present_card.clone(), present_card.clone()];
+        // Existing primary=1, secondary=2 stays intact even when user picks slot 2.
+        assert_eq!(
+            plan_sim_sessions(&both, Some(1), Some(2), 2),
+            Some(SimPlan {
+                primary_slot: 1,
+                secondary_slot: Some(2),
+            })
+        );
+        // Unprovisioned dual cards pick preferred slot as primary and the other as secondary.
+        assert_eq!(
+            plan_sim_sessions(&both, None, None, 2),
+            Some(SimPlan {
+                primary_slot: 2,
+                secondary_slot: Some(1),
+            })
+        );
+        // Single present card uses primary only.
+        assert_eq!(
+            plan_sim_sessions(&[present_card, empty_card.clone()], Some(1), None, 2),
+            Some(SimPlan {
+                primary_slot: 1,
+                secondary_slot: None,
+            })
+        );
+        assert_eq!(plan_sim_sessions(&[empty_card], None, None, 1), None);
     }
 }

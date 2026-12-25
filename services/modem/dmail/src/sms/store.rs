@@ -19,7 +19,7 @@ const MIN_DIGITS: usize = 7;
 
 /// The schema, one step per version. `PRAGMA user_version` counts the steps a
 /// store has taken. New steps go at the end; shipped ones never change.
-const MIGRATIONS: [&str; 6] = [
+const MIGRATIONS: [&str; 7] = [
     // 1: messages and received PDUs. Stores from before versions were counted
     // have these tables already.
     "CREATE TABLE IF NOT EXISTS messages (
@@ -122,6 +122,11 @@ const MIGRATIONS: [&str; 6] = [
          sequence INTEGER NOT NULL,
          data BLOB NOT NULL
      );",
+    // 7: record which SIM slot (1-based) carried each message, received PDU
+    // and call for dual-SIM standby (DSDS).
+    "ALTER TABLE messages ADD COLUMN slot INTEGER NOT NULL DEFAULT 1;
+     ALTER TABLE received ADD COLUMN slot INTEGER NOT NULL DEFAULT 1;
+     ALTER TABLE calls ADD COLUMN slot INTEGER NOT NULL DEFAULT 1;",
 ];
 
 pub struct Store {
@@ -191,12 +196,23 @@ impl Store {
         m: &Deliver,
         now: i64,
     ) -> rusqlite::Result<Option<(u64, String)>> {
+        self.receive_on_slot(pdu, m, now, 1)
+    }
+
+    pub fn receive_on_slot(
+        &mut self,
+        pdu: &[u8],
+        m: &Deliver,
+        now: i64,
+        slot: u8,
+    ) -> rusqlite::Result<Option<(u64, String)>> {
+        let slot = i64::from(slot.max(1));
         let time = m.time.unwrap_or(now);
         let tx = self.db.transaction()?;
         let added = tx.execute(
             "INSERT OR IGNORE INTO received
-                 (pdu, arrived, peer, reference, total, sequence, text, time)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (pdu, arrived, peer, reference, total, sequence, text, time, slot)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 pdu,
                 now,
@@ -205,7 +221,8 @@ impl Store {
                 m.part.map(|p| p.total),
                 m.part.map(|p| p.sequence),
                 m.text,
-                time
+                time,
+                slot
             ],
         )?;
         if added == 0 {
@@ -213,7 +230,7 @@ impl Store {
         }
         let done = match m.part {
             None => {
-                let (id, peer) = insert_incoming(&tx, &m.sender, &m.text, time)?;
+                let (id, peer) = insert_incoming(&tx, &m.sender, &m.text, time, slot)?;
                 tx.execute(
                     "UPDATE received SET message = ?1 WHERE pdu = ?2",
                     params![id as i64, pdu],
@@ -223,12 +240,12 @@ impl Store {
             Some(p) => {
                 let have: u32 = tx.query_row(
                     "SELECT COUNT(DISTINCT sequence) FROM received
-                     WHERE peer = ?1 AND reference = ?2 AND total = ?3 AND message IS NULL",
-                    params![m.sender, p.reference, p.total],
+                     WHERE peer = ?1 AND reference = ?2 AND total = ?3 AND slot = ?4 AND message IS NULL",
+                    params![m.sender, p.reference, p.total, slot],
                     |r| r.get(0),
                 )?;
                 if have >= u32::from(p.total) {
-                    join_parts(&tx, &m.sender, p.reference, p.total)?
+                    join_parts(&tx, &m.sender, p.reference, p.total, slot)?
                 } else {
                     None
                 }
@@ -384,7 +401,7 @@ impl Store {
         parts: &[MmsPart],
     ) -> rusqlite::Result<(u64, Option<String>)> {
         let tx = self.db.transaction()?;
-        let (id, peer) = insert_incoming(&tx, sender, text, time)?;
+        let (id, peer) = insert_incoming(&tx, sender, text, time, 1)?;
         for (sequence, (content_type, name, path, size)) in parts.iter().enumerate() {
             tx.execute(
                 "INSERT INTO message_parts (message, sequence, content_type, name, path, size)
@@ -483,17 +500,17 @@ impl Store {
     /// messages' ids and peers, blocked senders' left out.
     pub fn flush_stale_parts(&mut self, now: i64) -> rusqlite::Result<Vec<(u64, String)>> {
         let tx = self.db.transaction()?;
-        let groups: Vec<(String, u16, u8)> = tx
+        let groups: Vec<(String, u16, u8, i64)> = tx
             .prepare(
-                "SELECT peer, reference, total FROM received
+                "SELECT peer, reference, total, slot FROM received
                  WHERE message IS NULL AND total IS NOT NULL
-                 GROUP BY peer, reference, total HAVING MIN(arrived) < ?1",
+                 GROUP BY peer, reference, total, slot HAVING MIN(arrived) < ?1",
             )?
-            .query_map([now - PART_WAIT], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map([now - PART_WAIT], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut shown = Vec::new();
-        for (peer, reference, total) in groups {
-            shown.extend(join_parts(&tx, &peer, reference, total)?);
+        for (peer, reference, total, slot) in groups {
+            shown.extend(join_parts(&tx, &peer, reference, total, slot)?);
         }
         tx.commit()?;
         Ok(shown)
@@ -801,11 +818,23 @@ impl Store {
         outcome: &str,
         times: (i64, i64, i64),
     ) -> rusqlite::Result<u64> {
+        self.log_call_on_slot(number, incoming, outcome, times, 1)
+    }
+
+    pub fn log_call_on_slot(
+        &self,
+        number: &str,
+        incoming: bool,
+        outcome: &str,
+        times: (i64, i64, i64),
+        slot: u8,
+    ) -> rusqlite::Result<u64> {
         let (started, connected, ended) = times;
+        let slot = i64::from(slot.max(1));
         self.db.execute(
-            "INSERT INTO calls (number, incoming, outcome, started, connected, ended)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![number, incoming, outcome, started, connected, ended],
+            "INSERT INTO calls (number, incoming, outcome, started, connected, ended, slot)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![number, incoming, outcome, started, connected, ended, slot],
         )?;
         Ok(self.db.last_insert_rowid() as u64)
     }
@@ -899,6 +928,7 @@ fn insert_incoming(
     sender: &str,
     text: &str,
     time: i64,
+    slot: i64,
 ) -> rusqlite::Result<(u64, Option<String>)> {
     let blocked = is_blocked(tx, sender)?;
     let peer = if blocked {
@@ -907,9 +937,9 @@ fn insert_incoming(
         conversation_peer(tx, sender)?
     };
     tx.execute(
-        "INSERT INTO messages (peer, outgoing, text, time, state, read, blocked)
-         VALUES (?1, 0, ?2, ?3, 'received', ?4, ?4)",
-        params![peer, text, time, blocked],
+        "INSERT INTO messages (peer, outgoing, text, time, state, read, blocked, slot)
+         VALUES (?1, 0, ?2, ?3, 'received', ?4, ?4, ?5)",
+        params![peer, text, time, blocked, slot],
     )?;
     let id = tx.last_insert_rowid() as u64;
     if blocked {
@@ -926,24 +956,25 @@ fn join_parts(
     sender: &str,
     reference: u16,
     total: u8,
+    slot: i64,
 ) -> rusqlite::Result<Option<(u64, String)>> {
     let parts: Vec<(String, i64)> = tx
         .prepare(
             "SELECT text, time FROM received
-             WHERE peer = ?1 AND reference = ?2 AND total = ?3 AND message IS NULL
+             WHERE peer = ?1 AND reference = ?2 AND total = ?3 AND slot = ?4 AND message IS NULL
              GROUP BY sequence ORDER BY sequence",
         )?
-        .query_map(params![sender, reference, total], |r| {
+        .query_map(params![sender, reference, total, slot], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let text: String = parts.iter().map(|(t, _)| t.as_str()).collect();
     let time = parts.iter().map(|&(_, t)| t).min().unwrap_or_default();
-    let (id, peer) = insert_incoming(tx, sender, &text, time)?;
+    let (id, peer) = insert_incoming(tx, sender, &text, time, slot)?;
     tx.execute(
         "UPDATE received SET message = ?1
-         WHERE peer = ?2 AND reference = ?3 AND total = ?4 AND message IS NULL",
-        params![id as i64, sender, reference, total],
+         WHERE peer = ?2 AND reference = ?3 AND total = ?4 AND slot = ?5 AND message IS NULL",
+        params![id as i64, sender, reference, total, slot],
     )?;
     Ok(peer.map(|peer| (id, peer)))
 }
@@ -1215,6 +1246,49 @@ mod tests {
         let s = Store::in_memory().unwrap();
         assert_eq!(version(&s), MIGRATIONS.len());
         assert!(s.conversations(false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_7_tracks_slot_on_messages_received_and_calls() {
+        let db = Connection::open_in_memory().unwrap();
+        for (version, sql) in (1u32..=6).zip(&MIGRATIONS[..6]) {
+            db.execute_batch(sql).unwrap();
+            db.pragma_update(None, "user_version", version).unwrap();
+        }
+        db.execute(
+            "INSERT INTO messages (peer, outgoing, text, time, state, read)
+             VALUES ('10086', 0, 'legacy', 1, 'received', 0)",
+            [],
+        )
+        .unwrap();
+        let mut s = Store::init(db).unwrap();
+        assert_eq!(version(&s), 7);
+        let legacy_slot: i64 = s
+            .db
+            .query_row("SELECT slot FROM messages WHERE text = 'legacy'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(legacy_slot, 1);
+        let m2 = Deliver {
+            sender: "10010".into(),
+            time: Some(2),
+            text: "from sim 2".into(),
+            part: None,
+        };
+        let (msg_id, _) = s.receive_on_slot(&[1, 2, 3], &m2, 2, 2).unwrap().unwrap();
+        let got_msg_slot: i64 = s
+            .db
+            .query_row("SELECT slot FROM messages WHERE id = ?1", [msg_id as i64], |r| r.get(0))
+            .unwrap();
+        let got_pdu_slot: i64 = s
+            .db
+            .query_row("SELECT slot FROM received WHERE message = ?1", [msg_id as i64], |r| r.get(0))
+            .unwrap();
+        let call_id = s.log_call_on_slot("10010", true, "missed", (10, 0, 20), 2).unwrap();
+        let got_call_slot: i64 = s
+            .db
+            .query_row("SELECT slot FROM calls WHERE id = ?1", [call_id as i64], |r| r.get(0))
+            .unwrap();
+        assert_eq!((got_msg_slot, got_pdu_slot, got_call_slot), (2, 2, 2));
     }
 
     #[test]
