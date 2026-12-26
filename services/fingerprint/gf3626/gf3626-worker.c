@@ -1892,7 +1892,7 @@ static int resident_connect(void)
 		return -1;
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };
 	memcpy(addr.sun_path, GF_SOCKET, sizeof(GF_SOCKET));
-	struct ucred peer;
+	struct ucred peer = { .pid = -1, .uid = (uid_t)-1, .gid = (gid_t)-1 };
 	socklen_t psz = sizeof(peer);
 	char exe[80];
 	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) ||
@@ -2016,8 +2016,8 @@ int main(int argc, char **argv)
 	}
 
 	/* Keep dumpable=1 on the thin resident_client proxy path so the
-	 * zero-capability resident server (CapabilityBoundingSet=) can
-	 * verify /proc/<client_pid>/exe via readlink() without CAP_SYS_PTRACE. */
+	 * resident server (CapabilityBoundingSet=CAP_SYS_PTRACE) can verify
+	 * /proc/<client_pid>/exe while keeping TEE state out of the proxy. */
 	int resident = resident_connect();
 	if (resident >= 0) {
 		const char *id_str = (!strcmp(op, "delete") && argc >= 4) ? argv[3] : NULL;

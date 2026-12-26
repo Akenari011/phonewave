@@ -166,8 +166,8 @@ if [[ -n "${BIXI_SPEAKERS_PCM_VOL:-}" ]]; then
     PCM_VOL="$BIXI_SPEAKERS_PCM_VOL"
 fi
 
-# Validate hard safety gain/volume ceilings (strict non-leading-zero base-10).
-if [[ ! "$AMP_GAIN" =~ ^(0|[1-9][0-9]*)$ ]]; then
+# Validate hard safety gain/volume ceilings (strict bounded-digit base-10, prevents 64-bit wrap).
+if [[ ! "$AMP_GAIN" =~ ^(0|[1-9][0-9]?)$ ]]; then
     echo "bixi-speakers: unsafe Amp Gain '$AMP_GAIN' (allowed 0..$MAX_SAFE_AMP_GAIN)" >&2
     exit 1
 fi
@@ -176,7 +176,7 @@ if (( 10#$AMP_GAIN < 0 || 10#$AMP_GAIN > MAX_SAFE_AMP_GAIN )); then
     exit 1
 fi
 
-if [[ ! "$PCM_VOL" =~ ^(0|[1-9][0-9]*)$ ]]; then
+if [[ ! "$PCM_VOL" =~ ^(0|[1-9][0-9]{0,2})$ ]]; then
     echo "bixi-speakers: unsafe Digital PCM Volume '$PCM_VOL' (allowed 0..$MAX_SAFE_PCM_VOL)" >&2
     exit 1
 fi
@@ -245,7 +245,7 @@ declare -A AMP_CALR=()
 for a in "${AMPS[@]}"; do
     slot="${SLOT_MAP[$a]}"
     calr=$(od -An -tu4 -j $((10#$slot * 4)) -N4 "$CAL_FILE" | tr -d '[:space:]')
-    if [[ ! "$calr" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    if [[ ! "$calr" =~ ^(0|[1-9][0-9]{0,4})$ ]]; then
         echo "bixi-speakers: out-of-range calibration R0='$calr' for $a (slot $slot)" >&2
         exit 1
     fi
@@ -272,7 +272,7 @@ c "TB ASPRX1 Slot Position" 2
 for a in "${AMPS[@]}"; do
     calr="${AMP_CALR[$a]}"
     ambient=$(r "$a DSP1 Protection 5f210 CAL_AMBIENT")
-    if [[ ! "$ambient" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    if [[ ! "$ambient" =~ ^(0|[1-9][0-9]{0,2})$ ]]; then
         echo "bixi-speakers: invalid CAL_AMBIENT '$ambient' for $a" >&2
         exit 1
     fi

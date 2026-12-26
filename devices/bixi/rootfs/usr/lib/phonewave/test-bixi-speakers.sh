@@ -404,4 +404,25 @@ run_case group_writable_conf 1 env \
     BIXI_SPEAKERS_CAL="$CAL_OK"
 assert_no_dsp_firmware_touched "$TMPDIR/group_writable_conf/amixer.log"
 
+# 8a. 64-bit integer wrap-around regression via config file (2^64+18 and 2^64+1)
+CONF_U64="$TMPDIR/u64_wrap.conf"
+cat << 'EOF' > "$CONF_U64"
+AMP_GAIN=18446744073709551634
+DIGITAL_PCM_VOLUME=18446744073709551617
+EOF
+chmod 0644 "$CONF_U64"
+run_case u64_wrap_amp_gain_and_pcm_vol_conf 1 env \
+    BIXI_SPEAKERS_CONF="$CONF_U64" \
+    BIXI_SPEAKERS_FW_DIR="$FW_OK" \
+    BIXI_SPEAKERS_CAL="$CAL_OK"
+assert_no_dsp_firmware_touched "$TMPDIR/u64_wrap_amp_gain_and_pcm_vol_conf/amixer.log"
+
+# 8b. 64-bit integer wrap-around regression via environment variables
+run_case u64_wrap_amp_gain_and_pcm_vol_env 1 env \
+    BIXI_SPEAKERS_FW_DIR="$FW_OK" \
+    BIXI_SPEAKERS_CAL="$CAL_OK" \
+    BIXI_SPEAKERS_AMP_GAIN="18446744073709551634" \
+    BIXI_SPEAKERS_PCM_VOL="18446744073709551617"
+assert_no_dsp_firmware_touched "$TMPDIR/u64_wrap_amp_gain_and_pcm_vol_env/amixer.log"
+
 echo "ALL bixi-speakers tests passed ($TOTAL/$TOTAL)"
