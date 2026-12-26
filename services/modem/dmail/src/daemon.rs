@@ -4075,7 +4075,10 @@ mod tests {
         let id = store
             .add_outgoing_on_slot("10010", "hello sim2", 100, slot)
             .unwrap();
-        assert_eq!(store.message_slots("10010", 0, 10).unwrap(), vec![(id, 2)]);
+        assert_eq!(
+            store.message_slots("10010", i64::MAX, 10).unwrap(),
+            vec![(id, 2)]
+        );
     }
 
     #[test]
