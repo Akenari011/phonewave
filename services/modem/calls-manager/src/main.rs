@@ -26,7 +26,7 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use async_io::Timer;
-use futures_lite::{StreamExt, future};
+use futures_lite::{StreamExt, future, stream};
 use zbus::Connection;
 use zbus::zvariant::Value;
 
@@ -46,6 +46,8 @@ const BEATS: u32 = 15;
 enum Event {
     /// dmail's calls changed, or dmail came or went.
     Calls,
+    /// Per-SIM states changed (for example, operator name settled).
+    SimStates,
     Invoked(u32, String),
     Token(u32, String),
     /// The vibration asked for runs out.
@@ -92,6 +94,14 @@ async fn run() -> zbus::Result<()> {
         .await?
         .map(|_| Event::Calls);
     let changes = voice.receive_calls_changed().await.map(|_| Event::Calls);
+    let sim_state_changes = match modem.as_ref() {
+        Some(m) => m
+            .receive_sim_states_changed()
+            .await
+            .map(|_| Event::SimStates)
+            .boxed_local(),
+        None => stream::pending().boxed_local(),
+    };
     let invoked = notifications
         .receive_action_invoked()
         .await?
@@ -106,7 +116,7 @@ async fn run() -> zbus::Result<()> {
             let args = signal.args().ok()?;
             Some(Event::Token(*args.id(), args.activation_token().clone()))
         });
-    let mut events = pin!(owners.or(changes).or(invoked).or(tokens));
+    let mut events = pin!(owners.or(changes).or(sim_state_changes).or(invoked).or(tokens));
     // The effect playing, and when it runs out.
     let mut playing: Option<(u64, Instant)> = None;
     let mut posted: Option<Posted> = None;
@@ -117,6 +127,29 @@ async fn run() -> zbus::Result<()> {
     let mut event = Event::Calls;
     loop {
         match event {
+            Event::SimStates => {
+                if posted.is_some() {
+                    let calls = voice
+                        .inner()
+                        .get_property::<Vec<CallRow>>("Calls")
+                        .await
+                        .unwrap_or_default();
+                    let call_slots = voice
+                        .inner()
+                        .get_property::<Vec<(u8, u8)>>("CallSlots")
+                        .await
+                        .unwrap_or_default();
+                    let sim_states = match modem.as_ref() {
+                        Some(modem) => modem
+                            .inner()
+                            .get_property::<Vec<SimStatusRow>>("SimStates")
+                            .await
+                            .unwrap_or_default(),
+                        None => Vec::new(),
+                    };
+                    posted = post(&notifications, &calls, &call_slots, &sim_states, posted).await;
+                }
+            }
             Event::Calls => {
                 let calls = voice.inner().get_property::<Vec<CallRow>>("Calls").await;
                 let calls = calls.unwrap_or_default();

@@ -1442,7 +1442,20 @@ impl Life {
             Command::SetDeliveryReports(enabled, reply) => {
                 d.set_delivery_reports(enabled, reply).await;
             }
-            Command::Send(id) => {
+            Command::Send(peer, text, reply) => {
+                let id = match d
+                    .store
+                    .lock()
+                    .unwrap()
+                    .add_outgoing_on_slot(&peer, &text, now(), d.settings.sim_slot)
+                {
+                    Ok(id) => id,
+                    Err(e) => {
+                        let _ = reply.try_send(Err(Error::Failed(format!("message store: {e}"))));
+                        return Ok(());
+                    }
+                };
+                let _ = reply.try_send(Ok(id));
                 if self
                     .sms
                     .try_send((id, d.settings.delivery_reports))

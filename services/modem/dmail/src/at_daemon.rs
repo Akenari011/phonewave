@@ -1830,7 +1830,20 @@ impl AtLife {
                 d.bus.publish_delivery_reports(on);
                 let _ = reply.try_send(Ok(()));
             }
-            Command::Send(id) => {
+            Command::Send(peer, text, reply) => {
+                let id = match d
+                    .store
+                    .lock()
+                    .unwrap()
+                    .add_outgoing_on_slot(&peer, &text, now(), d.settings.sim_slot)
+                {
+                    Ok(id) => id,
+                    Err(e) => {
+                        let _ = reply.try_send(Err(Error::Failed(format!("message store: {e}"))));
+                        return None;
+                    }
+                };
+                let _ = reply.try_send(Ok(id));
                 self.send_sms(d, id).await;
             }
             Command::SendOnSlot(peer, text, slot, reply) => {

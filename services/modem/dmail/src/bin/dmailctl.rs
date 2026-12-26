@@ -39,38 +39,54 @@ const USAGE: &str = "usage: dmailctl services
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
-/// Extracts an optional `--slot 1|2` or `--slot=1|2` anywhere in `args`.
+/// Extracts an optional leading `--slot 1|2` or `--slot=1|2` before positional
+/// arguments or `--`. Unknown `--` options are rejected, and positional values
+/// (including message text like `--slot=1`) are never parsed as flags.
 fn parse_slot_args<'a>(args: &'a [&'a str]) -> Result<(Option<u8>, Vec<&'a str>)> {
     let mut slot = None;
     let mut rest = Vec::with_capacity(args.len());
     let mut i = 0;
+    let mut parsing_opts = true;
     while i < args.len() {
         let arg = args[i];
-        let raw = if arg == "--slot" {
-            let next = args
-                .get(i + 1)
-                .ok_or("missing value for --slot (expected 1 or 2)")?;
-            i += 2;
-            Some(*next)
-        } else if let Some(val) = arg.strip_prefix("--slot=") {
-            i += 1;
-            Some(val)
+        if parsing_opts {
+            if arg == "--" {
+                parsing_opts = false;
+                i += 1;
+                continue;
+            }
+            let raw = if arg == "--slot" {
+                let next = args
+                    .get(i + 1)
+                    .ok_or("missing value for --slot (expected 1 or 2)")?;
+                i += 2;
+                Some(*next)
+            } else if let Some(val) = arg.strip_prefix("--slot=") {
+                i += 1;
+                Some(val)
+            } else if arg.starts_with("--") {
+                return Err(format!("unknown option {arg:?}").into());
+            } else {
+                parsing_opts = false;
+                rest.push(arg);
+                i += 1;
+                None
+            };
+            if let Some(raw) = raw {
+                if slot.is_some() {
+                    return Err("--slot may only be specified once".into());
+                }
+                let parsed: u8 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid slot {raw:?} (expected 1 or 2)"))?;
+                if !config::SIM_SLOTS.contains(&parsed) {
+                    return Err(format!("invalid slot {parsed} (expected 1 or 2)").into());
+                }
+                slot = Some(parsed);
+            }
         } else {
-            i += 1;
             rest.push(arg);
-            None
-        };
-        if let Some(raw) = raw {
-            if slot.is_some() {
-                return Err("--slot may only be specified once".into());
-            }
-            let parsed: u8 = raw
-                .parse()
-                .map_err(|_| format!("invalid slot {raw:?} (expected 1 or 2)"))?;
-            if !config::SIM_SLOTS.contains(&parsed) {
-                return Err(format!("invalid slot {parsed} (expected 1 or 2)").into());
-            }
-            slot = Some(parsed);
+            i += 1;
         }
     }
     Ok((slot, rest))
@@ -674,10 +690,14 @@ async fn send(number: &str, text: &str, slot: Option<u8>) -> Result {
         pdu::encode_submit(number, text, nanos as u8, false).map_err(|e| format!("{e:?}"))?;
     let wms = client(service::WMS).await?;
     if let Some(slot) = slot {
-        let sub = if slot == 2 {
+        let uim = client(service::UIM).await?;
+        let cards = sim::card_status(&uim).await?;
+        let sub = if cards.primary == Some(slot) {
+            wms::SUBSCRIPTION_PRIMARY
+        } else if cards.secondary == Some(slot) {
             wms::SUBSCRIPTION_SECONDARY
         } else {
-            wms::SUBSCRIPTION_PRIMARY
+            return Err(format!("SIM {slot} is not bound to any active subscription").into());
         };
         wms::bind_subscription(&wms, sub).await?;
     }
@@ -932,10 +952,6 @@ mod tests {
             (Some(2), vec!["10010"])
         );
         assert_eq!(
-            parse_slot_args(&["10010", "--slot", "1"]).unwrap(),
-            (Some(1), vec!["10010"])
-        );
-        assert_eq!(
             parse_slot_args(&["10010"]).unwrap(),
             (None, vec!["10010"])
         );
@@ -943,10 +959,26 @@ mod tests {
             parse_slot_args(&["--slot=2", "10010", "hello"]).unwrap(),
             (Some(2), vec!["10010", "hello"])
         );
+        // Once positional arguments start, flags inside message text are preserved verbatim.
         assert_eq!(
-            parse_slot_args(&["10010", "hello", "--slot=1"]).unwrap(),
-            (Some(1), vec!["10010", "hello"])
+            parse_slot_args(&["--slot", "2", "10010", "--slot=1"]).unwrap(),
+            (Some(2), vec!["10010", "--slot=1"])
         );
+        assert_eq!(
+            parse_slot_args(&["10010", "--slot=2"]).unwrap(),
+            (None, vec!["10010", "--slot=2"])
+        );
+        assert_eq!(
+            parse_slot_args(&["--", "--slot", "10010"]).unwrap(),
+            (None, vec!["--slot", "10010"])
+        );
+        assert_eq!(
+            parse_slot_args(&["--slot=1", "--", "--slots=2", "body"]).unwrap(),
+            (Some(1), vec!["--slots=2", "body"])
+        );
+        // Unknown options and malformed --slot values are rejected.
+        assert!(parse_slot_args(&["--slots=2", "10010"]).is_err());
+        assert!(parse_slot_args(&["--unknown", "10010"]).is_err());
         assert!(parse_slot_args(&["--slot", "3", "10010"]).is_err());
         assert!(parse_slot_args(&["--slot", "0", "10010"]).is_err());
         assert!(parse_slot_args(&["--slot", "abc", "10010"]).is_err());

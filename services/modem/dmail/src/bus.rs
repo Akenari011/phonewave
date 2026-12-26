@@ -49,8 +49,8 @@ pub enum Command {
     Restart(Reply),
     SetSimSlot(u8, Reply),
     SetDeliveryReports(bool, Reply),
-    /// Send the stored outgoing message with this id.
-    Send(u64),
+    /// Store the outgoing message with the active slot and send it.
+    Send(String, String, Sender<Result<u64, Error>>),
     /// Validate target slot readiness, store outgoing message with slot, and
     /// send it via that slot's WMS client without switching DDS.
     SendOnSlot(String, String, u8, Sender<Result<u64, Error>>),
@@ -459,17 +459,7 @@ impl Messages {
         }
         pdu::encode_submit(&peer, &text, 0, false)
             .map_err(|e| Error::InvalidArgs(format!("{e:?}")))?;
-        let id = self
-            .store
-            .lock()
-            .unwrap()
-            .add_outgoing(&peer, &text, now())
-            .map_err(store_error)?;
-        self.commands
-            .send(Command::Send(id))
-            .await
-            .map_err(|_| Error::Failed("dmail is stopping".into()))?;
-        Ok(id)
+        ask(&self.commands, |reply| Command::Send(peer, text, reply)).await
     }
 
     /// Sends on an explicit 1-based SIM slot without switching the default SIM
