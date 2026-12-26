@@ -25,9 +25,11 @@ const USAGE: &str = "usage: dmailctl services
        dmailctl status
        dmailctl number
        dmailctl unlock
+       dmailctl dial [--slot 1|2] NUMBER
+       dmailctl send [--slot 1|2] PEER TEXT
        dmailctl sms routes
        dmailctl sms listen
-       dmailctl sms send NUMBER|self TEXT
+       dmailctl sms send [--slot 1|2] NUMBER|self TEXT
        dmailctl data up APN
        dmailctl watch
        dmailctl radio cycle
@@ -37,12 +39,50 @@ const USAGE: &str = "usage: dmailctl services
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
+/// Extracts an optional `--slot 1|2` or `--slot=1|2` anywhere in `args`.
+fn parse_slot_args<'a>(args: &'a [&'a str]) -> Result<(Option<u8>, Vec<&'a str>)> {
+    let mut slot = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        let raw = if arg == "--slot" {
+            let next = args
+                .get(i + 1)
+                .ok_or("missing value for --slot (expected 1 or 2)")?;
+            i += 2;
+            Some(*next)
+        } else if let Some(val) = arg.strip_prefix("--slot=") {
+            i += 1;
+            Some(val)
+        } else {
+            i += 1;
+            rest.push(arg);
+            None
+        };
+        if let Some(raw) = raw {
+            if slot.is_some() {
+                return Err("--slot may only be specified once".into());
+            }
+            let parsed: u8 = raw
+                .parse()
+                .map_err(|_| format!("invalid slot {raw:?} (expected 1 or 2)"))?;
+            if !config::SIM_SLOTS.contains(&parsed) {
+                return Err(format!("invalid slot {parsed} (expected 1 or 2)").into());
+            }
+            slot = Some(parsed);
+        }
+    }
+    Ok((slot, rest))
+}
+
 fn main() -> ExitCode {
     // Die quietly when a pipe reader such as `grep -q` leaves early.
     // SAFETY: no other thread exists yet.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match refs.as_slice() {
         ["services"] => future::block_on(services()),
         ["status"] => future::block_on(status()),
         ["number"] => future::block_on(number()),
@@ -51,9 +91,31 @@ fn main() -> ExitCode {
         ["radio", "cycle"] => future::block_on(radio_cycle()),
         ["volte", "on"] => future::block_on(volte(true)),
         ["volte", "off"] => future::block_on(volte(false)),
+        ["dial", tail @ ..] => parse_slot_args(tail).and_then(|(slot, rest)| match rest.as_slice() {
+            [number] => future::block_on(dial_dbus(number, slot)),
+            _ => {
+                eprintln!("{USAGE}");
+                Err("invalid dial arguments".into())
+            }
+        }),
+        ["send", tail @ ..] => parse_slot_args(tail).and_then(|(slot, rest)| match rest.as_slice() {
+            [peer, text] => future::block_on(send_dbus(peer, text, slot)),
+            _ => {
+                eprintln!("{USAGE}");
+                Err("invalid send arguments".into())
+            }
+        }),
         ["sms", "routes"] => future::block_on(routes()),
         ["sms", "listen"] => future::block_on(listen()),
-        ["sms", "send", number, text] => future::block_on(send(number, text)),
+        ["sms", "send", tail @ ..] => {
+            parse_slot_args(tail).and_then(|(slot, rest)| match rest.as_slice() {
+                [number, text] => future::block_on(send(number, text, slot)),
+                _ => {
+                    eprintln!("{USAGE}");
+                    Err("invalid sms send arguments".into())
+                }
+            })
+        }
         ["location"] | ["location", "raw"] => Signals::new([Signal::Term, Signal::Int])
             .map_err(Into::into)
             .and_then(|mut signals| future::block_on(location(&mut signals, args.len() == 2))),
@@ -559,8 +621,46 @@ async fn number() -> Result {
     Ok(())
 }
 
+/// Calls `number` through the running dmail daemon on D-Bus without switching
+/// the default SIM or DDS when `slot` is given.
+async fn dial_dbus(number: &str, slot: Option<u8>) -> Result {
+    let conn = zbus::Connection::system().await?;
+    let proxy = zbus::Proxy::new(&conn, dmail::bus::NAME, dmail::bus::PATH, "org.dmail.Voice1").await?;
+    let id: u8 = match slot {
+        Some(slot) => proxy.call("DialOnSlot", &(number, slot)).await?,
+        None => proxy.call("Dial", &(number,)).await?,
+    };
+    match slot {
+        Some(slot) => println!("call {id} dialed on slot {slot}"),
+        None => println!("call {id} dialed"),
+    }
+    Ok(())
+}
+
+/// Sends `text` to `peer` through the running dmail daemon on D-Bus without
+/// switching the default SIM or DDS when `slot` is given.
+async fn send_dbus(peer: &str, text: &str, slot: Option<u8>) -> Result {
+    let conn = zbus::Connection::system().await?;
+    let proxy = zbus::Proxy::new(
+        &conn,
+        dmail::bus::NAME,
+        dmail::bus::PATH,
+        "org.dmail.Messages1",
+    )
+    .await?;
+    let id: u64 = match slot {
+        Some(slot) => proxy.call("SendOnSlot", &(peer, text, slot)).await?,
+        None => proxy.call("Send", &(peer, text)).await?,
+    };
+    match slot {
+        Some(slot) => println!("message {id} queued on slot {slot}"),
+        None => println!("message {id} queued"),
+    }
+    Ok(())
+}
+
 /// Sends `text` to `number`, or to the SIM's own number for "self".
-async fn send(number: &str, text: &str) -> Result {
+async fn send(number: &str, text: &str, slot: Option<u8>) -> Result {
     let own;
     let number = match number {
         "self" => {
@@ -573,6 +673,14 @@ async fn send(number: &str, text: &str) -> Result {
     let parts =
         pdu::encode_submit(number, text, nanos as u8, false).map_err(|e| format!("{e:?}"))?;
     let wms = client(service::WMS).await?;
+    if let Some(slot) = slot {
+        let sub = if slot == 2 {
+            wms::SUBSCRIPTION_SECONDARY
+        } else {
+            wms::SUBSCRIPTION_PRIMARY
+        };
+        wms::bind_subscription(&wms, sub).await?;
+    }
     for (part, n) in parts.iter().zip(1..) {
         match wms::raw_send(&wms, part).await? {
             (Ok(reference), _) => println!("part {n}/{}: sent, reference {reference}", parts.len()),
@@ -811,4 +919,38 @@ async fn xtra(file: Option<&str>) -> Result {
         None => println!("predicted orbits: none"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_slot_args;
+
+    #[test]
+    fn parses_dial_and_send_slot_args() {
+        assert_eq!(
+            parse_slot_args(&["--slot", "2", "10010"]).unwrap(),
+            (Some(2), vec!["10010"])
+        );
+        assert_eq!(
+            parse_slot_args(&["10010", "--slot", "1"]).unwrap(),
+            (Some(1), vec!["10010"])
+        );
+        assert_eq!(
+            parse_slot_args(&["10010"]).unwrap(),
+            (None, vec!["10010"])
+        );
+        assert_eq!(
+            parse_slot_args(&["--slot=2", "10010", "hello"]).unwrap(),
+            (Some(2), vec!["10010", "hello"])
+        );
+        assert_eq!(
+            parse_slot_args(&["10010", "hello", "--slot=1"]).unwrap(),
+            (Some(1), vec!["10010", "hello"])
+        );
+        assert!(parse_slot_args(&["--slot", "3", "10010"]).is_err());
+        assert!(parse_slot_args(&["--slot", "0", "10010"]).is_err());
+        assert!(parse_slot_args(&["--slot", "abc", "10010"]).is_err());
+        assert!(parse_slot_args(&["--slot"]).is_err());
+        assert!(parse_slot_args(&["--slot", "1", "--slot", "2", "10010"]).is_err());
+    }
 }

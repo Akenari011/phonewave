@@ -30,7 +30,10 @@ use futures_lite::{StreamExt, future};
 use zbus::Connection;
 use zbus::zvariant::Value;
 
-use bus::{CallRow, Haptics1Proxy, NotificationsProxy, SessionProxy, Voice1Proxy};
+use bus::{
+    CallRow, Haptics1Proxy, Modem1Proxy, NotificationsProxy, SessionProxy, SimStatusRow,
+    Voice1Proxy,
+};
 use words::Words;
 
 /// One beat of the ring: on, then off, in ms.
@@ -55,7 +58,7 @@ struct Posted {
     /// dmail's id of the call.
     call: u8,
     /// What it says, to post again only when that changes.
-    body: &'static str,
+    body: String,
 }
 
 fn main() -> ExitCode {
@@ -71,6 +74,7 @@ fn main() -> ExitCode {
 async fn run() -> zbus::Result<()> {
     let system = Connection::system().await?;
     let voice = Voice1Proxy::new(&system).await?;
+    let modem = Modem1Proxy::new(&system).await.ok();
     let haptics = Haptics1Proxy::new(&system).await?;
     let session = Connection::session().await?;
     let notifications = NotificationsProxy::new(&session).await?;
@@ -116,6 +120,19 @@ async fn run() -> zbus::Result<()> {
             Event::Calls => {
                 let calls = voice.inner().get_property::<Vec<CallRow>>("Calls").await;
                 let calls = calls.unwrap_or_default();
+                let call_slots = voice
+                    .inner()
+                    .get_property::<Vec<(u8, u8)>>("CallSlots")
+                    .await
+                    .unwrap_or_default();
+                let sim_states = match modem.as_ref() {
+                    Some(modem) => modem
+                        .inner()
+                        .get_property::<Vec<SimStatusRow>>("SimStates")
+                        .await
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                };
                 let ringing = calls
                     .iter()
                     .find(|call| call.3 == "incoming")
@@ -130,7 +147,7 @@ async fn run() -> zbus::Result<()> {
                     }
                     _ => {}
                 }
-                posted = post(&notifications, &calls, posted).await;
+                posted = post(&notifications, &calls, &call_slots, &sim_states, posted).await;
                 if ringing.is_some() && ringing != rung && locked(graphical.as_ref()).await {
                     open(&denial::calls_app(&denial::settings()), None);
                 }
@@ -175,11 +192,43 @@ async fn vibrate(haptics: &Haptics1Proxy<'_>) -> Option<(u64, Instant)> {
     }
 }
 
+/// Prepends `[SIM N]` (or `[SIM N · operator]`) only when at least two SIMs are
+/// present and the call's slot is known from `CallSlots`. Older single-SIM
+/// `dmail` instances return `base` unchanged.
+fn format_call_body(
+    base: &str,
+    call_id: u8,
+    call_slots: &[(u8, u8)],
+    sim_states: &[SimStatusRow],
+) -> String {
+    if sim_states.len() < 2 {
+        return base.to_owned();
+    }
+    let Some(&(_, slot)) = call_slots.iter().find(|&&(id, _)| id == call_id) else {
+        return base.to_owned();
+    };
+    if slot != 1 && slot != 2 {
+        return base.to_owned();
+    }
+    let operator = sim_states
+        .iter()
+        .find(|s| s.0 == slot)
+        .map(|s| s.4.trim())
+        .unwrap_or("");
+    if operator.is_empty() {
+        format!("[SIM {slot}] {base}")
+    } else {
+        format!("[SIM {slot} · {operator}] {base}")
+    }
+}
+
 /// Shows the call that matters, in place of the last notification: one
 /// ringing here first, else the one going on. Closes it once there is none.
 async fn post(
     notifications: &NotificationsProxy<'_>,
     calls: &[CallRow],
+    call_slots: &[(u8, u8)],
+    sim_states: &[SimStatusRow],
     posted: Option<Posted>,
 ) -> Option<Posted> {
     let shown = calls.iter().find(|call| call.3 == "incoming").or_else(|| {
@@ -200,12 +249,13 @@ async fn post(
     let settings = denial::settings();
     let words = Words::new(&settings);
     let ringing = state == "incoming";
-    let body = match state.as_str() {
+    let base_body = match state.as_str() {
         "incoming" => words.tr("Incoming call"),
         "dialing" | "alerting" => words.tr("Calling…"),
         "held" => words.tr("On hold"),
         _ => words.tr("Ongoing call"),
     };
+    let body = format_call_body(base_body, *call, call_slots, sim_states);
     let same = posted.as_ref().filter(|p| p.call == *call);
     if same.is_some_and(|p| p.body == body) {
         return posted;
@@ -235,7 +285,7 @@ async fn post(
     let replaces = posted.as_ref().map_or(0, |p| p.id);
     let name_of_app = desktop_entry(&app).map(|entry| entry.0).unwrap_or_default();
     match notifications
-        .notify(&name_of_app, replaces, "", &name, body, actions, hints, -1)
+        .notify(&name_of_app, replaces, "", &name, &body, actions, hints, -1)
         .await
     {
         Ok(id) => Some(Posted {
@@ -336,4 +386,50 @@ fn desktop_entry(id: &str) -> Option<(String, Vec<String>)> {
         }
     }
     Some((name.unwrap_or_default(), exec?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sim(slot: u8, operator: &str) -> SimStatusRow {
+        (slot, "registered".into(), "5g".into(), 80, operator.into(), false, true)
+    }
+
+    #[test]
+    fn formats_call_body_for_dual_and_single_sim() {
+        let single = vec![sim(1, "China Mobile")];
+        let dual = vec![sim(1, "中国移动"), sim(2, " ")];
+        let slots = vec![(1, 1), (129, 2)];
+
+        // Single SIM: untouched.
+        assert_eq!(
+            format_call_body("Incoming call", 1, &slots, &single),
+            "Incoming call"
+        );
+        // Legacy dmail missing CallSlots or SimStates: untouched.
+        assert_eq!(
+            format_call_body("Incoming call", 1, &[], &dual),
+            "Incoming call"
+        );
+        assert_eq!(
+            format_call_body("Incoming call", 1, &slots, &[]),
+            "Incoming call"
+        );
+        // Dual SIM with operator name.
+        assert_eq!(
+            format_call_body("来电", 1, &slots, &dual),
+            "[SIM 1 · 中国移动] 来电"
+        );
+        // Dual SIM with blank operator name and encoded secondary call id.
+        assert_eq!(
+            format_call_body("Incoming call", 129, &slots, &dual),
+            "[SIM 2] Incoming call"
+        );
+        // Unknown call id falls back cleanly.
+        assert_eq!(
+            format_call_body("Ongoing call", 7, &slots, &dual),
+            "Ongoing call"
+        );
+    }
 }

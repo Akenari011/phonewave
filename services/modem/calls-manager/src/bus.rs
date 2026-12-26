@@ -20,10 +20,28 @@ pub trait Voice1 {
     #[zbus(property)]
     fn calls(&self) -> zbus::Result<Vec<CallRow>>;
 
+    /// Optional `(call_id, sim_slot)` mapping exposed by DSDS-aware dmail.
+    #[zbus(property)]
+    fn call_slots(&self) -> zbus::Result<Vec<(u8, u8)>>;
+
     fn answer(&self, id: u8) -> zbus::Result<()>;
 
     /// Ends a call, or turns down an incoming one.
     fn hangup(&self, id: u8) -> zbus::Result<()>;
+}
+
+/// Per-SIM runtime snapshot from `Modem1.SimStates`:
+/// `(slot, state, technology, signal, operator, roaming, attached)`.
+pub type SimStatusRow = (u8, String, String, u8, String, bool, bool);
+
+#[proxy(
+    interface = "org.dmail.Modem1",
+    default_service = "org.dmail",
+    default_path = "/org/dmail"
+)]
+pub trait Modem1 {
+    #[zbus(property)]
+    fn sim_states(&self) -> zbus::Result<Vec<SimStatusRow>>;
 }
 
 #[proxy(

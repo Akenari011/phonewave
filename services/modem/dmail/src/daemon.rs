@@ -274,7 +274,10 @@ impl Daemon<'_> {
                     self.set_delivery_reports(enabled, reply).await;
                 }
                 Command::Send(id) => fail_send(&self.bus, &self.store, id).await,
-                Command::Dial(_, reply) => {
+                Command::SendOnSlot(_, _, _, reply) => {
+                    let _ = reply.try_send(Err(Error::NotReady("the modem failed".into())));
+                }
+                Command::Dial(_, reply) | Command::DialOnSlot(_, _, reply) => {
                     let _ = reply.try_send(Err(Error::NotReady("the modem failed".into())));
                 }
                 Command::Answer(_, reply)
@@ -537,8 +540,8 @@ impl Daemon<'_> {
             .update_location(|p| *p = LocationProps::with_state("unavailable"));
         life.end_session().await;
         // The modem's calls went with it.
-        life.update_calls(self, Vec::new()).await;
         life.secondary_calls.clear();
+        life.update_calls(self, Vec::new()).await;
         self.publish_data(if self.settings.data_enabled {
             "connecting"
         } else {
@@ -697,15 +700,160 @@ pub(crate) struct Tracked {
     pub(crate) declined: bool,
 }
 
+/// High bit reserved in exposed D-Bus call IDs for the secondary QMI voice
+/// subscription so primary and secondary 1-based modem call IDs never collide.
+pub(crate) const SECONDARY_CALL_ID_BIT: u8 = 0x80;
+
+pub(crate) fn encode_call_id(raw_id: u8, is_secondary: bool) -> Result<u8, Error> {
+    if raw_id == 0 || raw_id >= SECONDARY_CALL_ID_BIT {
+        return Err(Error::Failed(format!("unsupported modem call id {raw_id}")));
+    }
+    Ok(exposed_call_id(raw_id, is_secondary))
+}
+
+fn exposed_call_id(raw_id: u8, is_secondary: bool) -> u8 {
+    if is_secondary {
+        raw_id | SECONDARY_CALL_ID_BIT
+    } else {
+        raw_id
+    }
+}
+
+pub(crate) fn decode_call_id(exposed_id: u8) -> (bool, u8) {
+    if exposed_id & SECONDARY_CALL_ID_BIT != 0 {
+        (true, exposed_id & !SECONDARY_CALL_ID_BIT)
+    } else {
+        (false, exposed_id)
+    }
+}
+
+fn resolve_call_target(
+    primary_calls: &[Tracked],
+    secondary_calls: &[Tracked],
+    has_secondary: bool,
+    exposed_id: u8,
+) -> Result<(bool, u8), Error> {
+    if let Some(t) = primary_calls
+        .iter()
+        .find(|t| exposed_call_id(t.call.id, false) == exposed_id)
+    {
+        return Ok((false, t.call.id));
+    }
+    if has_secondary
+        && let Some(t) = secondary_calls
+            .iter()
+            .find(|t| exposed_call_id(t.call.id, true) == exposed_id)
+    {
+        return Ok((true, t.call.id));
+    }
+    // Right after Dial returns, the call may not have appeared in
+    // ALL_CALL_STATUS_IND yet: fall back to the reversible ID encoding.
+    let (is_secondary, raw_id) = decode_call_id(exposed_id);
+    if raw_id == 0 || (is_secondary && !has_secondary) {
+        return Err(Error::InvalidArgs(format!("no call {exposed_id}")));
+    }
+    Ok((is_secondary, raw_id))
+}
+
+fn has_active_call(calls: &[Tracked]) -> bool {
+    calls.iter().any(|t| t.call.state != voice::State::Ended)
+}
+
+fn is_emergency_number(number: &str) -> bool {
+    matches!(number, "112" | "911" | "110" | "119" | "120")
+}
+
+fn check_slot_for_action(
+    radio_enabled: bool,
+    target_slot: u8,
+    primary_slot: u8,
+    primary_sim: Sim,
+    primary_state: &str,
+    secondary: Option<(u8, Sim, &str)>,
+    require_registered: bool,
+) -> Result<bool, Error> {
+    bus::validate_sim_slot(target_slot)?;
+    if !radio_enabled {
+        return Err(Error::NotReady("the radio is off".into()));
+    }
+    let (is_secondary, sim, state) = if target_slot == primary_slot {
+        (false, primary_sim, primary_state)
+    } else if let Some((sec_slot, sec_sim, sec_state)) = secondary
+        && sec_slot == target_slot
+    {
+        (true, sec_sim, sec_state)
+    } else {
+        return Err(Error::NotReady(format!("SIM {target_slot} is not present")));
+    };
+    match sim {
+        Sim::Missing => return Err(Error::NotReady(format!("SIM {target_slot} is not present"))),
+        Sim::Locked => return Err(Error::NotReady(format!("SIM {target_slot} is locked"))),
+        Sim::Ready => {}
+    }
+    if require_registered && state != "registered" {
+        return Err(Error::NotReady(format!(
+            "SIM {target_slot} is not registered"
+        )));
+    }
+    Ok(is_secondary)
+}
+
+fn check_dial_dsds_conflict(
+    is_secondary: bool,
+    primary_slot: u8,
+    primary_calls: &[Tracked],
+    secondary_slot: Option<u8>,
+    secondary_calls: &[Tracked],
+) -> Result<(), Error> {
+    if is_secondary {
+        if has_active_call(primary_calls) {
+            return Err(Error::NotReady(format!(
+                "SIM {primary_slot} already has an active call"
+            )));
+        }
+    } else if has_active_call(secondary_calls) {
+        let other = secondary_slot.unwrap_or(2);
+        return Err(Error::NotReady(format!(
+            "SIM {other} already has an active call"
+        )));
+    }
+    Ok(())
+}
+
 fn bus_call(t: &Tracked) -> bus::Call {
+    bus_call_exposed(t, false)
+}
+
+fn bus_call_exposed(t: &Tracked, is_secondary: bool) -> bus::Call {
     let direction = if t.call.incoming { "in" } else { "out" };
     (
-        t.call.id,
+        exposed_call_id(t.call.id, is_secondary),
         t.call.number.clone(),
         direction.into(),
         t.call.state.as_str().into(),
         t.connected,
     )
+}
+
+fn build_calls_snapshot(
+    primary: &[Tracked],
+    primary_slot: u8,
+    secondary: &[Tracked],
+    secondary_slot: u8,
+) -> (Vec<bus::Call>, Vec<(u8, u8)>) {
+    let mut calls = Vec::with_capacity(primary.len() + secondary.len());
+    let mut slots = Vec::with_capacity(primary.len() + secondary.len());
+    for t in primary {
+        let c = bus_call_exposed(t, false);
+        slots.push((c.0, primary_slot));
+        calls.push(c);
+    }
+    for t in secondary {
+        let c = bus_call_exposed(t, true);
+        slots.push((c.0, secondary_slot));
+        calls.push(c);
+    }
+    (calls, slots)
 }
 
 fn call_error(e: qmi::Error) -> Error {
@@ -735,15 +883,17 @@ fn log_call_on_slot(d: &Daemon<'_>, t: &Tracked, slot: u8) {
 /// Takes the modem's list of calls: publishes Voice1.Calls, and logs each
 /// call that ended or left the list, with CallEnded.
 pub(crate) fn update_calls(d: &Daemon<'_>, calls: &mut Vec<Tracked>, listed: Vec<voice::Call>) {
-    let _ = update_calls_list(d, calls, listed, 1, &[]);
+    let _ = update_calls_list(d, calls, listed, false, 1, &[], 2);
 }
 
 fn update_calls_list(
     d: &Daemon<'_>,
     calls: &mut Vec<Tracked>,
     listed: Vec<voice::Call>,
+    is_secondary: bool,
     slot: u8,
     other_calls: &[Tracked],
+    other_slot: u8,
 ) -> Vec<Tracked> {
     let mut kept = Vec::new();
     let mut ended = Vec::new();
@@ -757,7 +907,11 @@ fn update_calls_list(
             connected = now();
         }
         if was.map(|t| t.call.state) != Some(call.state) {
-            log(format!("call {}: {}", call.id, call.state.as_str()));
+            log(format!(
+                "sim {slot} call {}: {}",
+                exposed_call_id(call.id, is_secondary),
+                call.state.as_str()
+            ));
         }
         let tracked = Tracked {
             started: was.map_or_else(now, |t| t.started),
@@ -774,16 +928,22 @@ fn update_calls_list(
     for t in calls.iter() {
         let gone = |list: &[Tracked]| list.iter().all(|k| k.call.id != t.call.id);
         if gone(&kept) && gone(&ended) {
-            log(format!("call {}: ended", t.call.id));
+            log(format!(
+                "sim {slot} call {}: ended",
+                exposed_call_id(t.call.id, is_secondary)
+            ));
             ended.push(t.clone());
         }
     }
     *calls = kept;
-    let mut all: Vec<bus::Call> = calls.iter().map(bus_call).collect();
-    all.extend(other_calls.iter().map(bus_call));
-    d.bus.publish_calls(all);
+    let (all, slots) = if is_secondary {
+        build_calls_snapshot(other_calls, other_slot, calls, slot)
+    } else {
+        build_calls_snapshot(calls, slot, other_calls, other_slot)
+    };
+    d.bus.publish_calls_with_slots(all, slots);
     for t in &ended {
-        d.bus.call_ended(&bus_call(t));
+        d.bus.call_ended(&bus_call_exposed(t, is_secondary));
         log_call_on_slot(d, t, slot);
     }
     ended
@@ -2029,12 +2189,29 @@ impl Life {
     }
 
     async fn update_calls(&mut self, d: &Daemon<'_>, listed: Vec<voice::Call>) {
-        update_calls_list(d, &mut self.calls, listed, self.primary_slot, &self.secondary_calls);
+        let sec_slot = self.secondary.as_ref().map_or(2, |s| s.slot);
+        update_calls_list(
+            d,
+            &mut self.calls,
+            listed,
+            false,
+            self.primary_slot,
+            &self.secondary_calls,
+            sec_slot,
+        );
     }
 
     async fn update_calls_secondary(&mut self, d: &Daemon<'_>, listed: Vec<voice::Call>) {
         let slot = self.secondary.as_ref().map_or(2, |s| s.slot);
-        update_calls_list(d, &mut self.secondary_calls, listed, slot, &self.calls);
+        update_calls_list(
+            d,
+            &mut self.secondary_calls,
+            listed,
+            true,
+            slot,
+            &self.calls,
+            self.primary_slot,
+        );
     }
 
     async fn on_wds(&mut self, d: &Daemon<'_>, msg: Message) {
@@ -2438,28 +2615,101 @@ impl Life {
                 d.set_delivery_reports(enabled, reply).await;
             }
             Command::Dial(number, reply) => {
-                let voice = if self.selected_is_secondary(d) {
+                let is_secondary = self.selected_is_secondary(d);
+                let voice = if is_secondary {
                     self.secondary.as_ref().map_or(&self.m.voice, |s| &s.voice)
                 } else {
                     &self.m.voice
                 };
-                let id = voice::dial(voice, &number).await;
-                let _ = reply.try_send(id.map_err(call_error));
+                let id = voice::dial(voice, &number)
+                    .await
+                    .map_err(call_error)
+                    .and_then(|raw_id| encode_call_id(raw_id, is_secondary));
+                let _ = reply.try_send(id);
+            }
+            Command::DialOnSlot(number, slot, reply) => {
+                let secondary = self
+                    .secondary
+                    .as_ref()
+                    .map(|s| (s.slot, s.sim, s.net.state.as_str()));
+                let require_reg = !is_emergency_number(&number);
+                let target = check_slot_for_action(
+                    d.settings.radio_enabled,
+                    slot,
+                    self.primary_slot,
+                    self.sim,
+                    &self.primary_net.state,
+                    secondary,
+                    require_reg,
+                )
+                .and_then(|is_sec| {
+                    check_dsds_call_conflict(
+                        is_sec,
+                        self.primary_slot,
+                        &self.calls,
+                        self.secondary.as_ref().map(|s| s.slot),
+                        &self.secondary_calls,
+                    )?;
+                    Ok(is_sec)
+                });
+                let is_secondary = match target {
+                    Ok(is_sec) => is_sec,
+                    Err(e) => {
+                        let _ = reply.try_send(Err(e));
+                        return;
+                    }
+                };
+                let voice = if is_secondary {
+                    self.secondary.as_ref().map_or(&self.m.voice, |s| &s.voice)
+                } else {
+                    &self.m.voice
+                };
+                let id = voice::dial(voice, &number)
+                    .await
+                    .map_err(call_error)
+                    .and_then(|raw_id| encode_call_id(raw_id, is_secondary));
+                let _ = reply.try_send(id);
             }
             Command::Answer(id, reply) => {
-                let voice = self.voice_for_call(id);
-                let done = voice::answer(voice, id).await;
+                let (in_sec, raw_id) = match resolve_call_target(
+                    &self.calls,
+                    &self.secondary_calls,
+                    self.secondary.is_some(),
+                    id,
+                ) {
+                    Ok(target) => target,
+                    Err(e) => {
+                        let _ = reply.try_send(Err(e));
+                        return;
+                    }
+                };
+                let voice = self.voice_client(in_sec);
+                let done = voice::answer(voice, raw_id).await;
                 let _ = reply.try_send(done.map_err(call_error));
             }
             Command::Hangup(id, reply) => {
+                let (in_sec, raw_id) = match resolve_call_target(
+                    &self.calls,
+                    &self.secondary_calls,
+                    self.secondary.is_some(),
+                    id,
+                ) {
+                    Ok(target) => target,
+                    Err(e) => {
+                        let _ = reply.try_send(Err(e));
+                        return;
+                    }
+                };
                 // Marked first: the call's end can come in before the reply.
                 let ringing = |t: &&mut Tracked| {
-                    t.call.id == id
+                    t.call.id == raw_id
                         && matches!(t.call.state, voice::State::Incoming | voice::State::Waiting)
                 };
-                let in_sec = self.calls.iter().all(|t| t.call.id != id)
-                    && self.secondary_calls.iter().any(|t| t.call.id == id);
-                let list = if in_sec { &mut self.secondary_calls } else { &mut self.calls };
+                let list = if in_sec {
+                    &mut self.secondary_calls
+                } else {
+                    &mut self.calls
+                };
                 let declined = match list.iter_mut().find(ringing) {
                     Some(t) => {
                         t.declined = true;
@@ -2467,17 +2717,17 @@ impl Life {
                     }
                     None => false,
                 };
-                let voice = if in_sec {
-                    self.secondary.as_ref().map_or(&self.m.voice, |s| &s.voice)
-                } else {
-                    &self.m.voice
-                };
-                let done = voice::end(voice, id).await;
+                let voice = self.voice_client(in_sec);
+                let done = voice::end(voice, raw_id).await;
                 if declined
                     && done.is_err()
-                    && let Some(t) = (if in_sec { &mut self.secondary_calls } else { &mut self.calls })
-                        .iter_mut()
-                        .find(|t| t.call.id == id)
+                    && let Some(t) = (if in_sec {
+                        &mut self.secondary_calls
+                    } else {
+                        &mut self.calls
+                    })
+                    .iter_mut()
+                    .find(|t| t.call.id == raw_id)
                 {
                     t.declined = false;
                 }
@@ -2503,27 +2753,49 @@ impl Life {
                 }
             }
             Command::Hold(id, hold, reply) => {
-                let in_sec = self.calls.iter().all(|t| t.call.id != id)
-                    && self.secondary_calls.iter().any(|t| t.call.id == id);
-                let states: Vec<_> = (if in_sec { &self.secondary_calls } else { &self.calls })
-                    .iter()
-                    .map(|t| (t.call.id, t.call.state))
-                    .collect();
-                let voice = if in_sec {
-                    self.secondary.as_ref().map_or(&self.m.voice, |s| &s.voice)
-                } else {
-                    &self.m.voice
+                let (in_sec, raw_id) = match resolve_call_target(
+                    &self.calls,
+                    &self.secondary_calls,
+                    self.secondary.is_some(),
+                    id,
+                ) {
+                    Ok(target) => target,
+                    Err(e) => {
+                        let _ = reply.try_send(Err(e));
+                        return;
+                    }
                 };
-                let done = match voice::can_switch_hold(&states, id, hold) {
+                let states: Vec<_> = (if in_sec {
+                    &self.secondary_calls
+                } else {
+                    &self.calls
+                })
+                .iter()
+                .map(|t| (t.call.id, t.call.state))
+                .collect();
+                let voice = self.voice_client(in_sec);
+                let done = match voice::can_switch_hold(&states, raw_id, hold) {
                     Ok(()) => voice::switch_hold(voice).await.map_err(call_error),
                     Err(e) => Err(e),
                 };
                 let _ = reply.try_send(done);
             }
             Command::SendDtmf(id, digits, reply) => {
-                let client = self.voice_for_call(id).clone();
+                let (in_sec, raw_id) = match resolve_call_target(
+                    &self.calls,
+                    &self.secondary_calls,
+                    self.secondary.is_some(),
+                    id,
+                ) {
+                    Ok(target) => target,
+                    Err(e) => {
+                        let _ = reply.try_send(Err(e));
+                        return;
+                    }
+                };
+                let client = self.voice_client(in_sec).clone();
                 d.ex.spawn(async move {
-                    let done = voice::dtmf(&client, id, &digits).await;
+                    let done = voice::dtmf(&client, raw_id, &digits).await;
                     let _ = reply.try_send(done.map_err(call_error));
                 })
                 .detach();
@@ -2536,13 +2808,50 @@ impl Life {
                     &self.m.wms
                 }
                 .clone();
-                let task = send(
-                    d.bus.clone(),
-                    d.store.clone(),
-                    wms,
-                    id,
-                    report,
-                );
+                let task = send(d.bus.clone(), d.store.clone(), wms, id, report);
+                d.ex.spawn(task).detach();
+            }
+            Command::SendOnSlot(peer, text, slot, reply) => {
+                let secondary = self
+                    .secondary
+                    .as_ref()
+                    .map(|s| (s.slot, s.sim, s.net.state.as_str()));
+                let is_secondary = match check_slot_for_action(
+                    d.settings.radio_enabled,
+                    slot,
+                    self.primary_slot,
+                    self.sim,
+                    &self.primary_net.state,
+                    secondary,
+                    true,
+                ) {
+                    Ok(is_sec) => is_sec,
+                    Err(e) => {
+                        let _ = reply.try_send(Err(e));
+                        return;
+                    }
+                };
+                let id = match d
+                    .store
+                    .lock()
+                    .unwrap()
+                    .add_outgoing_on_slot(&peer, &text, now(), slot)
+                {
+                    Ok(id) => id,
+                    Err(e) => {
+                        let _ = reply.try_send(Err(Error::Failed(format!("message store: {e}"))));
+                        return;
+                    }
+                };
+                let _ = reply.try_send(Ok(id));
+                let report = d.settings.delivery_reports;
+                let wms = if is_secondary {
+                    self.secondary.as_ref().map_or(&self.m.wms, |s| &s.wms)
+                } else {
+                    &self.m.wms
+                }
+                .clone();
+                let task = send(d.bus.clone(), d.store.clone(), wms, id, report);
                 d.ex.spawn(task).detach();
             }
         }
@@ -2636,9 +2945,8 @@ impl Life {
         self.connect(d).await;
     }
 
-    fn voice_for_call(&self, id: u8) -> &Rc<Client> {
-        if self.calls.iter().all(|t| t.call.id != id)
-            && self.secondary_calls.iter().any(|t| t.call.id == id)
+    fn voice_client(&self, is_secondary: bool) -> &Rc<Client> {
+        if is_secondary
             && let Some(ref sec) = self.secondary
         {
             return &sec.voice;
@@ -3365,5 +3673,141 @@ mod tests {
             })
         );
         assert_eq!(plan_sim_sessions(&[empty_card], None, None, 1), None);
+    }
+
+    fn tracked_call(raw_id: u8, state: voice::State, incoming: bool, number: &str) -> Tracked {
+        Tracked {
+            call: voice::Call {
+                id: raw_id,
+                state,
+                incoming,
+                number: number.into(),
+            },
+            started: 10,
+            connected: if state == voice::State::Active { 12 } else { 0 },
+            declined: false,
+        }
+    }
+
+    #[test]
+    fn call_id_encoding_prevents_dual_sim_collision() {
+        let p_id = encode_call_id(1, false).unwrap();
+        let s_id = encode_call_id(1, true).unwrap();
+        assert_eq!((p_id, s_id), (1, 129));
+        assert_ne!(p_id, s_id);
+        assert_eq!(decode_call_id(p_id), (false, 1));
+        assert_eq!(decode_call_id(s_id), (true, 1));
+
+        let primary = vec![tracked_call(1, voice::State::Active, false, "10086")];
+        let secondary = vec![tracked_call(1, voice::State::Incoming, true, "10010")];
+        // Primary subscription bound to physical slot 2, secondary to slot 1.
+        let (calls, slots) = build_calls_snapshot(&primary, 2, &secondary, 1);
+        assert_eq!(calls.len(), 2);
+        assert_eq!((calls[0].0, calls[0].1.as_str()), (1, "10086"));
+        assert_eq!((calls[1].0, calls[1].1.as_str()), (129, "10010"));
+        assert_eq!(slots, vec![(1, 2), (129, 1)]);
+
+        assert_eq!(
+            resolve_call_target(&primary, &secondary, true, 1).unwrap(),
+            (false, 1)
+        );
+        assert_eq!(
+            resolve_call_target(&primary, &secondary, true, 129).unwrap(),
+            (true, 1)
+        );
+        // Pre-indication fallback works for valid encoded IDs, rejects 0 and missing secondary.
+        assert_eq!(resolve_call_target(&[], &[], true, 130).unwrap(), (true, 2));
+        assert!(resolve_call_target(&[], &[], false, 129).is_err());
+        assert!(resolve_call_target(&[], &[], true, 0).is_err());
+        assert!(resolve_call_target(&[], &[], true, SECONDARY_CALL_ID_BIT).is_err());
+    }
+
+    #[test]
+    fn call_id_out_of_range_rejected() {
+        assert!(encode_call_id(0, false).is_err());
+        assert!(encode_call_id(0, true).is_err());
+        assert!(encode_call_id(128, false).is_err());
+        assert!(encode_call_id(255, true).is_err());
+        assert_eq!(encode_call_id(127, false).unwrap(), 127);
+        assert_eq!(encode_call_id(127, true).unwrap(), 255);
+    }
+
+    #[test]
+    fn validate_slot_and_dial_guards() {
+        assert!(bus::validate_sim_slot(0).is_err());
+        assert!(bus::validate_sim_slot(3).is_err());
+        assert!(bus::validate_sim_slot(1).is_ok());
+        assert!(bus::validate_sim_slot(2).is_ok());
+
+        // Radio off rejected.
+        assert!(
+            check_slot_for_action(false, 1, 1, Sim::Ready, "registered", None, true).is_err()
+        );
+        // Secondary absent / locked / unregistered rejected.
+        assert!(
+            check_slot_for_action(true, 2, 1, Sim::Ready, "registered", None, true).is_err()
+        );
+        assert!(
+            check_slot_for_action(
+                true,
+                2,
+                1,
+                Sim::Ready,
+                "registered",
+                Some((2, Sim::Locked, "searching")),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            check_slot_for_action(
+                true,
+                2,
+                1,
+                Sim::Ready,
+                "registered",
+                Some((2, Sim::Ready, "searching")),
+                true
+            )
+            .is_err()
+        );
+        // Ready and registered secondary routes without error even when primary is searching.
+        assert_eq!(
+            check_slot_for_action(
+                true,
+                2,
+                1,
+                Sim::Ready,
+                "searching",
+                Some((2, Sim::Ready, "registered")),
+                true
+            )
+            .unwrap(),
+            true
+        );
+        // Emergency number bypasses registration check.
+        assert!(is_emergency_number("112"));
+        assert!(!is_emergency_number("10010"));
+        assert_eq!(
+            check_slot_for_action(
+                true,
+                2,
+                1,
+                Sim::Ready,
+                "searching",
+                Some((2, Sim::Ready, "searching")),
+                !is_emergency_number("112"),
+            )
+            .unwrap(),
+            true
+        );
+
+        // DSDS conflict detection.
+        let active = vec![tracked_call(1, voice::State::Active, false, "10086")];
+        let ended = vec![tracked_call(1, voice::State::Ended, false, "10086")];
+        assert!(check_dial_dsds_conflict(true, 1, &active, Some(2), &[]).is_err());
+        assert!(check_dial_dsds_conflict(false, 1, &[], Some(2), &active).is_err());
+        assert!(check_dial_dsds_conflict(true, 1, &ended, Some(2), &[]).is_ok());
+        assert!(check_dial_dsds_conflict(false, 1, &active, Some(2), &[]).is_ok());
     }
 }

@@ -51,7 +51,12 @@ pub enum Command {
     SetDeliveryReports(bool, Reply),
     /// Send the stored outgoing message with this id.
     Send(u64),
+    /// Validate target slot readiness, store outgoing message with slot, and
+    /// send it via that slot's WMS client without switching DDS.
+    SendOnSlot(String, String, u8, Sender<Result<u64, Error>>),
     Dial(String, Sender<Result<u8, Error>>),
+    /// Place a voice call via explicit 1-based SIM slot without switching DDS.
+    DialOnSlot(String, u8, Sender<Result<u8, Error>>),
     Answer(u8, Reply),
     Hangup(u8, Reply),
     SendDtmf(u8, String, Reply),
@@ -62,6 +67,25 @@ pub enum Command {
     LocationStop(String, Reply),
     /// A bus name left the bus.
     NameLost(String),
+}
+
+pub(crate) fn validate_sim_slot(slot: u8) -> Result<(), Error> {
+    if !SIM_SLOTS.contains(&slot) {
+        return Err(Error::InvalidArgs(format!(
+            "slots are {} to {}",
+            SIM_SLOTS.start(),
+            SIM_SLOTS.end()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_dial_number(number: &str) -> Result<(), Error> {
+    let dialable = |b: u8| b.is_ascii_digit() || b"+*#".contains(&b);
+    if number.is_empty() || !number.bytes().all(dialable) {
+        return Err(Error::InvalidArgs("a number is digits, +, * and #".into()));
+    }
+    Ok(())
 }
 
 /// Sends a command to the core and waits for its answer. zbus keeps the
@@ -218,13 +242,7 @@ impl Modem {
 
     /// Saved; SMS and data move to that slot's SIM at once.
     async fn set_sim_slot(&self, slot: u8) -> Result<(), Error> {
-        if !SIM_SLOTS.contains(&slot) {
-            return Err(Error::InvalidArgs(format!(
-                "slots are {} to {}",
-                SIM_SLOTS.start(),
-                SIM_SLOTS.end()
-            )));
-        }
+        validate_sim_slot(slot)?;
         ask(&self.commands, |reply| Command::SetSimSlot(slot, reply)).await
     }
 
@@ -418,6 +436,20 @@ impl Messages {
             .map_err(store_error)
     }
 
+    /// `(id, slot)` pairs matching `ListMessages`'s filtering and paging.
+    fn list_message_slots(
+        &self,
+        peer: String,
+        before: i64,
+        limit: u32,
+    ) -> Result<Vec<(u64, u8)>, Error> {
+        self.store
+            .lock()
+            .unwrap()
+            .message_slots(&peer, before_or_newest(before), limit)
+            .map_err(store_error)
+    }
+
     /// Stores the message as `sending` and returns its id; MessageChanged
     /// follows with `sent` or `failed`, and with delivery reports on, later
     /// `delivered`, `undelivered` or `expired`.
@@ -438,6 +470,21 @@ impl Messages {
             .await
             .map_err(|_| Error::Failed("dmail is stopping".into()))?;
         Ok(id)
+    }
+
+    /// Sends on an explicit 1-based SIM slot without switching the default SIM
+    /// or DDS. Returns an error without persisting if that slot is not ready.
+    async fn send_on_slot(&self, peer: String, text: String, slot: u8) -> Result<u64, Error> {
+        validate_sim_slot(slot)?;
+        if text.is_empty() {
+            return Err(Error::InvalidArgs("empty message".into()));
+        }
+        pdu::encode_submit(&peer, &text, 0, false)
+            .map_err(|e| Error::InvalidArgs(format!("{e:?}")))?;
+        ask(&self.commands, |reply| {
+            Command::SendOnSlot(peer, text, slot, reply)
+        })
+        .await
     }
 
     /// ConversationRead follows, so the notification can go.
@@ -645,6 +692,7 @@ pub type Call = (u8, String, String, String, i64);
 
 pub struct Voice {
     calls: Vec<Call>,
+    call_slots: Vec<(u8, u8)>,
     commands: Sender<Command>,
     store: Arc<Mutex<Store>>,
 }
@@ -658,13 +706,28 @@ impl Voice {
         self.calls.clone()
     }
 
+    /// `(call_id, sim_slot)` mapping for every active entry in `Calls`, where
+    /// `call_id` matches the exposed ID and `sim_slot` is 1-based physical slot.
+    #[zbus(property)]
+    fn call_slots(&self) -> Vec<(u8, u8)> {
+        self.call_slots.clone()
+    }
+
     /// Returns the new call's id.
     async fn dial(&self, number: String) -> Result<u8, Error> {
-        let dialable = |b: u8| b.is_ascii_digit() || b"+*#".contains(&b);
-        if number.is_empty() || !number.bytes().all(dialable) {
-            return Err(Error::InvalidArgs("a number is digits, +, * and #".into()));
-        }
+        validate_dial_number(&number)?;
         ask(&self.commands, |reply| Command::Dial(number, reply)).await
+    }
+
+    /// Dials on an explicit 1-based SIM slot without switching the default SIM
+    /// or DDS. Returns the exposed call id.
+    async fn dial_on_slot(&self, number: String, slot: u8) -> Result<u8, Error> {
+        validate_dial_number(&number)?;
+        validate_sim_slot(slot)?;
+        ask(&self.commands, |reply| {
+            Command::DialOnSlot(number, slot, reply)
+        })
+        .await
     }
 
     async fn answer(&self, id: u8) -> Result<(), Error> {
@@ -705,6 +768,15 @@ impl Voice {
             .lock()
             .unwrap()
             .call_log(before, limit)
+            .map_err(store_error)
+    }
+
+    /// `(id, slot)` pairs matching `ListCallLog`'s filtering and paging.
+    fn list_call_log_slots(&self, before: u64, limit: u32) -> Result<Vec<(u64, u8)>, Error> {
+        self.store
+            .lock()
+            .unwrap()
+            .call_log_slots(before, limit)
             .map_err(store_error)
     }
 
@@ -988,7 +1060,7 @@ pub fn now() -> i64 {
 enum Out {
     Modem(ModemProps),
     Data(DataProps),
-    Calls(Vec<Call>),
+    Calls(Vec<Call>, Vec<(u8, u8)>),
     DeliveryReports(bool),
     MessageReceived(u64, String),
     MessageChanged(u64, String),
@@ -1064,6 +1136,7 @@ impl Bus {
                 PATH,
                 Voice {
                     calls: Vec::new(),
+                    call_slots: Vec::new(),
                     commands: commands.clone(),
                     store,
                 },
@@ -1138,9 +1211,17 @@ impl Bus {
         self.send(Out::MessageChanged(id, state.into()));
     }
 
-    /// Sets Voice1.Calls, announcing a change.
+    /// Sets Voice1.Calls, announcing a change. Legacy single-SIM callers
+    /// default every call to slot 1.
     pub fn publish_calls(&self, calls: Vec<Call>) {
-        self.send(Out::Calls(calls));
+        let slots = calls.iter().map(|c| (c.0, 1)).collect();
+        self.publish_calls_with_slots(calls, slots);
+    }
+
+    /// Sets Voice1.CallSlots and Voice1.Calls atomically in order, announcing
+    /// changes.
+    pub fn publish_calls_with_slots(&self, calls: Vec<Call>, slots: Vec<(u8, u8)>) {
+        self.send(Out::Calls(calls, slots));
     }
 
     pub fn call_ended(&self, c: &Call) {
@@ -1302,12 +1383,19 @@ async fn apply(conn: &Connection, out: Out) -> zbus::Result<()> {
                 d.last_failure_changed(e).await?;
             }
         }
-        Out::Calls(calls) => {
+        Out::Calls(calls, slots) => {
             let iface = server.interface::<_, Voice>(PATH).await?;
             let mut v = iface.get_mut().await;
+            let e = iface.signal_emitter();
+            // Publish CallSlots before Calls so observers reacting to Calls
+            // always see the matching slot ownership map.
+            if v.call_slots != slots {
+                v.call_slots = slots;
+                v.call_slots_changed(e).await?;
+            }
             if v.calls != calls {
                 v.calls = calls;
-                v.calls_changed(iface.signal_emitter()).await?;
+                v.calls_changed(e).await?;
             }
         }
         Out::DeliveryReports(enabled) => {

@@ -1833,6 +1833,28 @@ impl AtLife {
             Command::Send(id) => {
                 self.send_sms(d, id).await;
             }
+            Command::SendOnSlot(peer, text, slot, reply) => {
+                if slot != d.settings.sim_slot {
+                    let _ = reply.try_send(Err(Error::NotSupported(format!(
+                        "SIM {slot} is not available on this modem"
+                    ))));
+                    return;
+                }
+                let id = match d
+                    .store
+                    .lock()
+                    .unwrap()
+                    .add_outgoing_on_slot(&peer, &text, now(), slot)
+                {
+                    Ok(id) => id,
+                    Err(e) => {
+                        let _ = reply.try_send(Err(Error::Failed(format!("message store: {e}"))));
+                        return;
+                    }
+                };
+                let _ = reply.try_send(Ok(id));
+                self.send_sms(d, id).await;
+            }
             Command::Dial(number, reply) => match self.at.cmd(&format!("ATD{number};")).await {
                 Ok(_) => {
                     self.refresh_calls(d).await;
@@ -1843,6 +1865,24 @@ impl AtLife {
                     let _ = reply.try_send(Err(Error::Failed(e)));
                 }
             },
+            Command::DialOnSlot(number, slot, reply) => {
+                if slot != d.settings.sim_slot {
+                    let _ = reply.try_send(Err(Error::NotSupported(format!(
+                        "SIM {slot} is not available on this modem"
+                    ))));
+                    return;
+                }
+                match self.at.cmd(&format!("ATD{number};")).await {
+                    Ok(_) => {
+                        self.refresh_calls(d).await;
+                        let id = self.calls.last().map_or(1, |c| c.id);
+                        let _ = reply.try_send(Ok(id));
+                    }
+                    Err(e) => {
+                        let _ = reply.try_send(Err(Error::Failed(e)));
+                    }
+                }
+            }
             Command::Answer(_id, reply) => {
                 let r = self.at.cmd("ATA").await.map(|_| ()).map_err(Error::Failed);
                 let _ = reply.try_send(r);

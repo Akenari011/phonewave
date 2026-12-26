@@ -1451,7 +1451,44 @@ impl Life {
                     fail_send(&d.bus, &d.store, id).await;
                 }
             }
+            Command::SendOnSlot(peer, text, slot, reply) => {
+                if slot != d.settings.sim_slot {
+                    let _ = reply.try_send(Err(Error::NotSupported(format!(
+                        "SIM {slot} is not available on this modem"
+                    ))));
+                    return Ok(());
+                }
+                let id = match d
+                    .store
+                    .lock()
+                    .unwrap()
+                    .add_outgoing_on_slot(&peer, &text, now(), slot)
+                {
+                    Ok(id) => id,
+                    Err(e) => {
+                        let _ = reply.try_send(Err(Error::Failed(format!("message store: {e}"))));
+                        return Ok(());
+                    }
+                };
+                let _ = reply.try_send(Ok(id));
+                if self
+                    .sms
+                    .try_send((id, d.settings.delivery_reports))
+                    .is_err()
+                {
+                    fail_send(&d.bus, &d.store, id).await;
+                }
+            }
             Command::Dial(number, reply) => self.dial(number, reply).await?,
+            Command::DialOnSlot(number, slot, reply) => {
+                if slot != d.settings.sim_slot {
+                    let _ = reply.try_send(Err(Error::NotSupported(format!(
+                        "SIM {slot} is not available on this modem"
+                    ))));
+                    return Ok(());
+                }
+                self.dial(number, reply).await?;
+            }
             Command::Answer(id, reply) => {
                 let done = match calls::cp_id(id).filter(|_| self.calls.has(id)) {
                     Some(_) => self.call_request(id::AIMS_ANSWER, &calls::answer()).await?,

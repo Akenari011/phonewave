@@ -519,12 +519,25 @@ impl Store {
     /// Adds an outgoing message in state `sending`. Its conversation leaves
     /// the archive.
     pub fn add_outgoing(&mut self, peer: &str, text: &str, now: i64) -> rusqlite::Result<u64> {
+        self.add_outgoing_on_slot(peer, text, now, 1)
+    }
+
+    /// Adds an outgoing message in state `sending`, recording the 1-based SIM
+    /// slot carrying it. Its conversation leaves the archive.
+    pub fn add_outgoing_on_slot(
+        &mut self,
+        peer: &str,
+        text: &str,
+        now: i64,
+        slot: u8,
+    ) -> rusqlite::Result<u64> {
+        let slot = i64::from(slot.max(1));
         let tx = self.db.transaction()?;
         let peer = conversation_peer(&tx, peer)?;
         tx.execute(
-            "INSERT INTO messages (peer, outgoing, text, time, state, read)
-             VALUES (?1, 1, ?2, ?3, 'sending', 1)",
-            params![peer, text, now],
+            "INSERT INTO messages (peer, outgoing, text, time, state, read, slot)
+             VALUES (?1, 1, ?2, ?3, 'sending', 1, ?4)",
+            params![peer, text, now, slot],
         )?;
         let id = tx.last_insert_rowid() as u64;
         tx.execute("DELETE FROM archived WHERE peer = ?1", [peer])?;
@@ -667,6 +680,28 @@ impl Store {
                     r.get(3)?,
                     r.get(4)?,
                 ))
+            })?
+            .collect()
+    }
+
+    /// `(id, slot)` pairs matching the exact filtering, ordering and paging of
+    /// [`Self::messages`].
+    pub fn message_slots(
+        &self,
+        peer: &str,
+        before: i64,
+        limit: u32,
+    ) -> rusqlite::Result<Vec<(u64, u8)>> {
+        let peer = conversation_peer(&self.db, peer)?;
+        self.db
+            .prepare(
+                "SELECT id, slot FROM messages
+                 WHERE peer = ?1 AND blocked = 0 AND time < ?2
+                 ORDER BY time DESC, id DESC LIMIT ?3",
+            )?
+            .query_map(params![peer, before, limit], |r| {
+                let slot = r.get::<_, i64>(1)?.clamp(1, i64::from(u8::MAX)) as u8;
+                Ok((r.get::<_, i64>(0)? as u64, slot))
             })?
             .collect()
     }
@@ -859,6 +894,22 @@ impl Store {
                     r.get(5)?,
                     r.get(6)?,
                 ))
+            })?
+            .collect()
+    }
+
+    /// `(id, slot)` pairs matching the exact filtering, ordering and paging of
+    /// [`Self::call_log`].
+    pub fn call_log_slots(&self, before: u64, limit: u32) -> rusqlite::Result<Vec<(u64, u8)>> {
+        let before = if before == 0 { i64::MAX } else { before as i64 };
+        self.db
+            .prepare(
+                "SELECT id, slot FROM calls
+                 WHERE id < ?1 ORDER BY id DESC LIMIT ?2",
+            )?
+            .query_map(params![before, limit], |r| {
+                let slot = r.get::<_, i64>(1)?.clamp(1, i64::from(u8::MAX)) as u8;
+                Ok((r.get::<_, i64>(0)? as u64, slot))
             })?
             .collect()
     }
@@ -1450,5 +1501,73 @@ mod tests {
         assert!(s.delete_logged_call(out).unwrap());
         assert!(!s.delete_logged_call(out).unwrap());
         assert_eq!(s.call_log(0, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn outgoing_on_slot_and_message_slots_pagination() {
+        let mut s = Store::in_memory().unwrap();
+        let id1 = s.add_outgoing("+3900", "default sim1", 10).unwrap();
+        let id2 = s.add_outgoing_on_slot("+3900", "explicit sim2", 20, 2).unwrap();
+        let id3 = s.add_outgoing_on_slot("+3900", "second sim2 same ts", 20, 2).unwrap();
+        let id4 = s.add_outgoing_on_slot("+3900", "explicit sim1", 30, 1).unwrap();
+        // Blocked sender message must not appear in messages or message_slots.
+        s.block("+3999").unwrap();
+        let blocked = Deliver {
+            sender: "+3999".into(),
+            time: Some(40),
+            text: "spam".into(),
+            part: None,
+        };
+        assert_eq!(s.receive_on_slot(b"blk", &blocked, 40, 2).unwrap(), None);
+
+        let msgs = s.messages("+3900", i64::MAX, 10).unwrap();
+        let slots = s.message_slots("+3900", i64::MAX, 10).unwrap();
+        assert_eq!(
+            msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![id4, id3, id2, id1]
+        );
+        assert_eq!(slots, vec![(id4, 1), (id3, 2), (id2, 2), (id1, 1)]);
+
+        // Paging with `before` and `limit` matches `messages`.
+        let paged_msgs = s.messages("+3900", 30, 2).unwrap();
+        let paged_slots = s.message_slots("+3900", 30, 2).unwrap();
+        assert_eq!(
+            paged_msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![id3, id2]
+        );
+        assert_eq!(paged_slots, vec![(id3, 2), (id2, 2)]);
+        // Clamping zero slot falls back to 1.
+        let id0 = s.add_outgoing_on_slot("+3900", "zero fallback", 5, 0).unwrap();
+        assert_eq!(s.message_slots("+3900", 10, 5).unwrap(), vec![(id0, 1)]);
+    }
+
+    #[test]
+    fn call_log_slots_matches_call_log_pagination() {
+        let s = Store::in_memory().unwrap();
+        let c1 = s
+            .log_call("+3901", false, "answered", (10, 12, 20))
+            .unwrap();
+        let c2 = s
+            .log_call_on_slot("+3902", true, "missed", (30, 0, 40), 2)
+            .unwrap();
+        let c3 = s
+            .log_call_on_slot("+3903", false, "unanswered", (50, 0, 60), 1)
+            .unwrap();
+        let c4 = s
+            .log_call_on_slot("+3904", true, "answered", (70, 72, 90), 2)
+            .unwrap();
+
+        let all = s.call_log(0, 10).unwrap();
+        let all_slots = s.call_log_slots(0, 10).unwrap();
+        assert_eq!(
+            all.iter().map(|c| c.0).collect::<Vec<_>>(),
+            vec![c4, c3, c2, c1]
+        );
+        assert_eq!(all_slots, vec![(c4, 2), (c3, 1), (c2, 2), (c1, 1)]);
+
+        let paged = s.call_log(c4, 2).unwrap();
+        let paged_slots = s.call_log_slots(c4, 2).unwrap();
+        assert_eq!(paged.iter().map(|c| c.0).collect::<Vec<_>>(), vec![c3, c2]);
+        assert_eq!(paged_slots, vec![(c3, 1), (c2, 2)]);
     }
 }
