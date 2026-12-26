@@ -33,6 +33,7 @@ static volatile sig_atomic_t worker_stopping;
 
 #ifdef TEST_WITH_STORAGE
 #include "qcomtee_object.h"
+#include "qcomtee_object_types.h"
 #include "gf3626-storage.h"
 #endif
 
@@ -231,7 +232,7 @@ static void test_storage_backup_trunc_and_dir_owner(void)
 	}
 
 	/* 3. Verify gf_storage_backup truncates stale .bak tail completely (O_TRUNC). */
-	char tpl_dir[PATH_MAX];
+	char tpl_dir[256];
 	snprintf(tpl_dir, sizeof(tpl_dir), "%s/templates", dir);
 	assert(mkdir(tpl_dir, 0700) == 0);
 	assert(chmod(tpl_dir, 0700) == 0);
