@@ -195,10 +195,8 @@ async fn status() -> Result {
     let s = network::serving(&nas).await?;
     let technology = network::shown_technology(&nas, &s).await?;
     println!("network: {}", network_line(&s, technology));
-    let (usage, voice) = network::voice_preference(&nas).await?;
-    println!(
-        "usage {usage:?} (1 voice, 2 data centric), voice domain {voice:?} (2 cs, 3 ps preferred)"
-    );
+    let pref = network::voice_preference(&nas).await?;
+    println!("voice preference: {}", network::voice_preference_text(&pref));
     if let Some((mcc, mnc, name)) = &s.plmn {
         println!("operator: {name} ({mcc}-{mnc:02})");
     }
@@ -263,14 +261,10 @@ async fn watch() -> Result {
 /// voice over 2G/3G preferred. Lasts until the modem restarts.
 async fn volte(on: bool) -> Result {
     let nas = client(service::NAS).await?;
-    let (usage, voice) = if on {
-        (network::VOICE_CENTRIC, network::VOICE_PS_PREFERRED)
-    } else {
-        (network::DATA_CENTRIC, network::VOICE_CS_PREFERRED)
-    };
-    network::set_voice_preference(&nas, usage, voice).await?;
-    let (usage, voice) = network::voice_preference(&nas).await?;
-    println!("usage {usage:?}, voice domain {voice:?}");
+    let want = network::wanted_voice_preference(on);
+    network::set_voice_preference(&nas, &want).await?;
+    let pref = network::voice_preference(&nas).await?;
+    println!("voice preference: {}", network::voice_preference_text(&pref));
     Ok(())
 }
 

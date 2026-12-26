@@ -67,6 +67,35 @@ const PS_REFUSED: [u8; 3] = [7, 8, 14];
 const GNSS_SESSION: u8 = 1;
 /// After a failed XTRA download or injection, the next try waits this long.
 const XTRA_RETRY: Duration = Duration::from_secs(600);
+const VOICE_PREF_DEBOUNCE: Duration = Duration::from_secs(2);
+/// Hold VOICE_CENTRIC briefly whenever an IMS registration attempt starts or
+/// reopens so a Qualcomm modem sitting in DATA_CENTRIC wakes its IMS stack and
+/// sends DCM_ACTIVATE; fall back to DATA_CENTRIC once the wake window expires
+/// if still unregistered so a SIM without VoLTE does not stay on LTE.
+const IMS_VOICE_WAKE_WINDOW: Duration = Duration::from_secs(40);
+
+fn voice_preference_for_ims_at(
+    ims: Registration,
+    wake_until: Option<Instant>,
+    now: Instant,
+) -> network::VoicePreference {
+    let wake_active = ims == Registration::Registering
+        && wake_until.is_some_and(|until| now < until);
+    network::wanted_voice_preference(ims == Registration::Registered || wake_active)
+}
+
+fn should_send_voice_preference(
+    last: Option<(Instant, network::VoicePreference)>,
+    want: network::VoicePreference,
+    now: Instant,
+) -> bool {
+    match last {
+        Some((at, sent)) if sent == want && now.saturating_duration_since(at) < VOICE_PREF_DEBOUNCE => {
+            false
+        }
+        _ => true,
+    }
+}
 
 pub(crate) fn log(what: impl std::fmt::Display) {
     eprintln!("dmail: {what}");
@@ -100,6 +129,7 @@ enum Event {
     /// The modem registered its GNSS engine after dmail looked for it.
     GnssUp(Addr),
     Ims(Registration),
+    ImsWakeTimeout,
     /// The IPv4 routing table changed.
     Routes,
     Command(Command),
@@ -407,6 +437,9 @@ impl Daemon<'_> {
             dns_default: None,
             calls: Vec::new(),
             ims: Registration::Off,
+            ims_wake_until: None,
+            _ims_wake_task: None,
+            voice_pref_sent: None,
             gnss: None,
             events,
             phonebook: None,
@@ -469,6 +502,7 @@ impl Daemon<'_> {
                 Event::Gnss(msg) => life.on_gnss(self, msg).await,
                 Event::GnssUp(addr) => life.gnss_up(self, addr).await,
                 Event::Ims(r) => life.on_ims(self, &mut props, r).await,
+                Event::ImsWakeTimeout => life.hold_voice_preference().await,
                 Event::Routes => life.follow_routes(self).await,
                 Event::Command(Command::Restart(reply)) => {
                     if !life.calls.is_empty() {
@@ -560,8 +594,8 @@ async fn configure(m: &Modem, radio_enabled: bool) -> Result<(), (&'static str, 
             .await
             .map_err(|e| ("going low power", e))?;
     }
-    // Until IMS registers: see DESIGN.md, Boot, step 4.
-    network::set_voice_preference(&m.nas, network::DATA_CENTRIC, network::VOICE_CS_PREFERRED)
+    // Until IMS registers: keep DATA_CENTRIC + VOICE_PS_PREFERRED + PS_ONLY so 5G SA stays stable.
+    network::set_voice_preference(&m.nas, &network::wanted_voice_preference(false))
         .await
         .map_err(|e| ("voice preference", e))?;
     network::report_changes(&m.nas)
@@ -988,6 +1022,9 @@ struct Life {
     /// The modem's calls.
     calls: Vec<Tracked>,
     ims: Registration,
+    ims_wake_until: Option<Instant>,
+    _ims_wake_task: Option<Task<()>>,
+    voice_pref_sent: Option<(Instant, network::VoicePreference)>,
     /// The modem's GNSS engine, if it has one.
     gnss: Option<Gnss>,
     events: Sender<Event>,
@@ -1316,25 +1353,29 @@ impl Life {
         }
     }
 
-    /// VoLTE preferred while IMS is registered or trying to, 2G/3G the rest
-    /// of the time. The carrier profile loads once the SIM opens and sets
-    /// VoLTE preferred whatever IMS does: see DESIGN.md, Boot, step 4, and
-    /// VoLTE.
-    async fn hold_voice_preference(&self) {
+    /// Voice-centric while IMS is registered (or within the 40 s wake window
+    /// when starting/reopening IMS), data-centric otherwise, always keeping
+    /// VOICE_PS_PREFERRED and SERVICE_DOMAIN_PS_ONLY so 5G SA does not drop to 4G.
+    async fn hold_voice_preference(&mut self) {
+        let now = Instant::now();
+        let want = voice_preference_for_ims_at(self.ims, self.ims_wake_until, now);
+        if !should_send_voice_preference(self.voice_pref_sent, want, now) {
+            return;
+        }
         let nas = &self.m.nas;
-        let want = if self.ims != Registration::Off {
-            (network::VOICE_CENTRIC, network::VOICE_PS_PREFERRED)
-        } else {
-            (network::DATA_CENTRIC, network::VOICE_CS_PREFERRED)
-        };
         match network::voice_preference(nas).await {
-            Ok((Some(usage), Some(voice))) if (usage, voice) == want => {}
-            Ok((usage, voice)) => {
+            Ok(have) if have == want => {
+                self.voice_pref_sent = Some((Instant::now(), want));
+            }
+            Ok(have) => {
                 log(format!(
-                    "voice preference was usage {usage:?}, voice domain {voice:?}; setting {want:?}"
+                    "voice preference was {}; setting {}",
+                    network::voice_preference_text(&have),
+                    network::voice_preference_text(&want)
                 ));
-                if let Err(e) = network::set_voice_preference(nas, want.0, want.1).await {
-                    log(format!("voice preference: {e}"));
+                match network::set_voice_preference(nas, &want).await {
+                    Ok(()) => self.voice_pref_sent = Some((Instant::now(), want)),
+                    Err(e) => log(format!("voice preference: {e}")),
                 }
             }
             Err(e) => log(format!("voice preference: {e}")),
@@ -1360,6 +1401,18 @@ impl Life {
             return;
         }
         self.ims = r;
+        if r == Registration::Registering {
+            let until = Instant::now() + IMS_VOICE_WAKE_WINDOW;
+            self.ims_wake_until = Some(until);
+            let tx = self.events.clone();
+            self._ims_wake_task = Some(d.ex.spawn(async move {
+                Timer::at(until).await;
+                let _ = tx.try_send(Event::ImsWakeTimeout);
+            }));
+        } else {
+            self.ims_wake_until = None;
+            self._ims_wake_task = None;
+        }
         props.ims = r.as_str().into();
         d.publish_modem(props);
         self.hold_voice_preference().await;
