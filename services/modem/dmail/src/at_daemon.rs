@@ -1838,7 +1838,7 @@ impl AtLife {
                     let _ = reply.try_send(Err(Error::NotSupported(format!(
                         "SIM {slot} is not available on this modem"
                     ))));
-                    return;
+                    return None;
                 }
                 let id = match d
                     .store
@@ -1849,7 +1849,7 @@ impl AtLife {
                     Ok(id) => id,
                     Err(e) => {
                         let _ = reply.try_send(Err(Error::Failed(format!("message store: {e}"))));
-                        return;
+                        return None;
                     }
                 };
                 let _ = reply.try_send(Ok(id));
@@ -1870,7 +1870,7 @@ impl AtLife {
                     let _ = reply.try_send(Err(Error::NotSupported(format!(
                         "SIM {slot} is not available on this modem"
                     ))));
-                    return;
+                    return None;
                 }
                 match self.at.cmd(&format!("ATD{number};")).await {
                     Ok(_) => {

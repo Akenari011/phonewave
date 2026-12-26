@@ -2643,7 +2643,7 @@ impl Life {
                     require_reg,
                 )
                 .and_then(|is_sec| {
-                    check_dsds_call_conflict(
+                    check_dial_dsds_conflict(
                         is_sec,
                         self.primary_slot,
                         &self.calls,
