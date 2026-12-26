@@ -70,6 +70,7 @@ const VOICE_PREF_DEBOUNCE: Duration = Duration::from_secs(2);
 /// primary network or secondary signal indications.
 const SECONDARY_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
 const FIVEGA_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
+const FIVEGA_HOLD_WINDOW: Duration = Duration::from_secs(25);
 
 fn voice_preference_for_ims(ims: Registration) -> network::VoicePreference {
     network::wanted_voice_preference(ims == Registration::Registered)
@@ -1113,6 +1114,7 @@ struct SlotNet {
     attached: bool,
     pin_retries: u32,
     shown: Option<network::Shown>,
+    fivega_seen_at: Option<Instant>,
 }
 
 impl Default for SlotNet {
@@ -1126,6 +1128,7 @@ impl Default for SlotNet {
             attached: false,
             pin_retries: 0,
             shown: None,
+            fivega_seen_at: None,
         }
     }
 }
@@ -1300,13 +1303,20 @@ async fn reported_technology(
     nas: &Client,
     s: &network::Serving,
     shown: network::Shown,
+    fivega_seen_at: &mut Option<Instant>,
 ) -> &'static str {
-    if s.registered()
-        && shown.technology == network::Technology::G5
-        && network::is_5ga_active(nas).await
-    {
-        "5ga"
+    if s.registered() && shown.technology == network::Technology::G5 {
+        if network::is_5ga_active(nas).await {
+            *fivega_seen_at = Some(Instant::now());
+            "5ga"
+        } else if fivega_seen_at.is_some_and(|at| at.elapsed() < FIVEGA_HOLD_WINDOW) {
+            "5ga"
+        } else {
+            *fivega_seen_at = None;
+            "5g"
+        }
     } else {
+        *fivega_seen_at = None;
         shown.technology.as_str()
     }
 }
@@ -1639,7 +1649,7 @@ impl Life {
                         network::shown_from(&s, None)
                     }
                 };
-                let technology = reported_technology(&self.m.nas, &s, shown).await;
+                let technology = reported_technology(&self.m.nas, &s, shown, &mut self.primary_net.fivega_seen_at).await;
                 let was = (
                     self.primary_net.state.clone(),
                     self.primary_net.technology.clone(),
@@ -1726,7 +1736,11 @@ impl Life {
                         network::shown_from(&s, None)
                     }
                 };
-                let technology = reported_technology(&nas, &s, shown).await;
+                let mut sec_fivega = self.secondary.as_ref().and_then(|sec| sec.net.fivega_seen_at);
+                let technology = reported_technology(&nas, &s, shown, &mut sec_fivega).await;
+                if let Some(sec) = self.secondary.as_mut() {
+                    sec.net.fivega_seen_at = sec_fivega;
+                }
                 let (radio_changed, was) = {
                     let sec = self.secondary.as_ref().unwrap();
                     (
@@ -1857,8 +1871,12 @@ impl Life {
                 {
                     self.fivega_refresh_at = Some(Instant::now());
                     let next = if network::is_5ga_active(&self.m.nas).await {
+                        self.primary_net.fivega_seen_at = Some(Instant::now());
+                        "5ga"
+                    } else if self.primary_net.fivega_seen_at.is_some_and(|at| at.elapsed() < FIVEGA_HOLD_WINDOW) {
                         "5ga"
                     } else {
+                        self.primary_net.fivega_seen_at = None;
                         "5g"
                     };
                     if next != self.primary_net.technology {
