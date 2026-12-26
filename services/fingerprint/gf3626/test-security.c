@@ -119,7 +119,7 @@ static void test_trusted_file_boundaries(void)
 		assert(gf_open_trusted_ro_file(nonroot_path, 4096, NULL) == -EPERM);
 		assert(gf3626_read_file(nonroot_path, &buf, &len, 4096) == -EPERM);
 
-		struct stat st;
+		struct stat st = { 0 };
 		int fd = gf_open_trusted_ro_file(reg_path, 4096, &st);
 		assert(fd >= 0);
 		assert(st.st_uid == 0 && (size_t)st.st_size == sizeof(payload) - 1);

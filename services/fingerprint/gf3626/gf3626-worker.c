@@ -688,7 +688,7 @@ static int gf_upload_models(struct gf_ctx *g, const uint8_t *cfg)
 		return 0;
 
 	const char *hal_path = gf_resolve_env_path(g->resident, GF_HAL_SO_ENV, GF_HAL_SO_PATH);
-	struct stat st;
+	struct stat st = { 0 };
 	int fd = gf_open_trusted_ro_file(hal_path, 64 * 1024 * 1024, &st);
 	if (fd < 0) {
 		fprintf(stderr, "gf3626-worker: open trusted %s: %s\n",
