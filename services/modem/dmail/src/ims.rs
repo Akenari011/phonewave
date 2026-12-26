@@ -357,15 +357,39 @@ enum ServeOutcome {
 /// Indices of live bearers eligible for sharing on WDS internal 236.
 /// Same-family bearers come first; pass `None` for cross-family fallback
 /// after both IP families fail to start a separate bearer.
+#[cfg(test)]
 fn share_candidate_indices(families: &[u8], wanted_family: Option<u8>) -> Vec<usize> {
-    match wanted_family {
-        Some(f) => families
-            .iter()
-            .enumerate()
-            .filter(|(_, bf)| **bf == f)
-            .map(|(i, _)| i)
-            .collect(),
-        None => (0..families.len()).collect(),
+    let subs: Vec<(u32, u8)> = families
+        .iter()
+        .map(|&f| (data::SUBSCRIPTION_PRIMARY, f))
+        .collect();
+    share_candidate_indices_for_sub(&subs, data::SUBSCRIPTION_PRIMARY, wanted_family)
+}
+
+fn share_candidate_indices_for_sub(
+    bearers: &[(u32, u8)],
+    subscription: u32,
+    wanted_family: Option<u8>,
+) -> Vec<usize> {
+    bearers
+        .iter()
+        .enumerate()
+        .filter(|(_, (sub, fam))| {
+            *sub == subscription && wanted_family.is_none_or(|wf| *fam == wf)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Resolves the QMI WDS subscription ID (1 = primary SIM, 2 = secondary SIM)
+/// requested by a `DCM_ACTIVATE` message. Qualcomm IMSDCM encodes the 1-based
+/// subscription ID in TLV 0x12 / 0x13 and the 0-based slot index in TLV 0x11.
+fn activation_subscription(msg: &Message) -> u32 {
+    match u32_tlv(msg, 0x12).or_else(|| u32_tlv(msg, 0x13)) {
+        Some(2) => data::SUBSCRIPTION_SECONDARY,
+        Some(1) => data::SUBSCRIPTION_PRIMARY,
+        _ if u32_tlv(msg, 0x11) == Some(1) => data::SUBSCRIPTION_SECONDARY,
+        _ => data::SUBSCRIPTION_PRIMARY,
     }
 }
 
@@ -903,7 +927,19 @@ fn matches_bearer_lease(
 /// Whether the address WDS reports is still the bearer's own address (and not
 /// the unspecified address of a session that went away).
 fn still_active_address(original: IpAddr, queried: IpAddr) -> bool {
-    queried == original && !queried.is_unspecified()
+    if original.is_unspecified() || queried.is_unspecified() {
+        return false;
+    }
+    match (original, queried) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => a == b,
+        // 3GPP TS 29.061 / RFC 6459 assigns a dedicated /64 prefix to each IMS
+        // PDN bearer; Qualcomm WDS 0x002D may synthesize a different lower-64
+        // IID across queries on the same live call.
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            !a.is_loopback() && !b.is_loopback() && a.octets()[..8] == b.octets()[..8]
+        }
+        _ => false,
+    }
 }
 
 /// rmnet_ims0, removed however the run ends.
@@ -939,6 +975,7 @@ struct Bearer {
     token: Vec<u8>,
     aliases: Vec<Vec<u8>>,
     mux: u8,
+    subscription: u32,
     family: u8,
     address: IpAddr,
     mode: String,
@@ -1274,6 +1311,9 @@ impl<'a> Ims<'a> {
         let mut udp_buf = vec![0u8; 4096];
         let mut attempt = Attempt::start_with_pause(*attempt_pause);
         let mut reconnect = ReconnectWatch::new(*reconnect_step);
+        if *reconnect_step > 0 {
+            reconnect.mark_active();
+        }
         match self
             .imsa
             .call(Message::request(IMSA_GET_REGISTRATION_STATUS), TIMEOUT)
@@ -1392,6 +1432,12 @@ impl<'a> Ims<'a> {
                         if let Err(e) = self.send_properties().await {
                             break Err(e);
                         }
+                        reconnect.mark_active();
+                        reconnect.arm_if_idle(
+                            attempt.registered,
+                            self.bearers.is_empty(),
+                            Instant::now(),
+                        );
                     } else {
                         log(format!("handshake UDP kind={kind:?} ({n} bytes)"));
                     }
@@ -1449,6 +1495,12 @@ impl<'a> Ims<'a> {
                             if let Err(e) = self.send_properties().await {
                                 break Err(e);
                             }
+                            reconnect.mark_active();
+                            reconnect.arm_if_idle(
+                                attempt.registered,
+                                self.bearers.is_empty(),
+                                now,
+                            );
                         }
                     }
                     if let Some(action) = attempt.timer_action(now) {
@@ -1653,6 +1705,7 @@ impl<'a> Ims<'a> {
             return Ok((handle, mux, address, mode, true));
         }
         let _ = self.drop_lease(&token).await;
+        let subscription = activation_subscription(msg);
         let used: Vec<u8> = self.bearers.iter().map(|b| b.mux).collect();
         let mux = alloc_bearer_mux(&used)
             .ok_or_else(|| "no free IMS bearer mux ID".to_owned())?;
@@ -1664,7 +1717,7 @@ impl<'a> Ims<'a> {
             let wds = wds_on(
                 self.endpoint,
                 mux,
-                data::SUBSCRIPTION_PRIMARY,
+                subscription,
                 family,
             )
             .await?;
@@ -1701,7 +1754,10 @@ impl<'a> Ims<'a> {
                     ));
                     if call_already_present(&reply) {
                         saw_236 = true;
-                        if let Some(shared) = self.try_share_bearer(&token, Some(family)).await {
+                        if let Some(shared) = self
+                            .try_share_bearer(&token, subscription, Some(family))
+                            .await
+                        {
                             return Ok(shared);
                         }
                     }
@@ -1721,6 +1777,7 @@ impl<'a> Ims<'a> {
                         token,
                         aliases: Vec::new(),
                         mux,
+                        subscription,
                         family,
                         address,
                         mode: mode.clone(),
@@ -1735,7 +1792,7 @@ impl<'a> Ims<'a> {
             }
         }
         if saw_236 {
-            if let Some(shared) = self.try_share_bearer(&token, None).await {
+            if let Some(shared) = self.try_share_bearer(&token, subscription, None).await {
                 return Ok(shared);
             }
             log(format!(
@@ -1749,10 +1806,15 @@ impl<'a> Ims<'a> {
     async fn try_share_bearer(
         &mut self,
         token: &[u8],
+        subscription: u32,
         wanted_family: Option<u8>,
     ) -> Option<(u32, u8, IpAddr, String, bool)> {
-        let families: Vec<u8> = self.bearers.iter().map(|b| b.family).collect();
-        let candidates = share_candidate_indices(&families, wanted_family);
+        let metas: Vec<(u32, u8)> = self
+            .bearers
+            .iter()
+            .map(|b| (b.subscription, b.family))
+            .collect();
+        let candidates = share_candidate_indices_for_sub(&metas, subscription, wanted_family);
         let mut shared = None;
         for idx in candidates {
             let b = &self.bearers[idx];
@@ -2263,6 +2325,24 @@ mod tests {
         assert!(!still_active_address(address, Ipv4Addr::new(10, 0, 0, 6).into()));
         let zero: IpAddr = Ipv4Addr::UNSPECIFIED.into();
         assert!(!still_active_address(zero, zero));
+
+        let v6_a: IpAddr = "2408:8557:5440:2e23:b8b2:6649:9174:67e8".parse().unwrap();
+        let v6_b: IpAddr = "2408:8557:5440:2e23:6cfe:2eba:904d:b9dd".parse().unwrap();
+        let v6_other: IpAddr = "2408:8557:5440:2e24:6cfe:2eba:904d:b9dd".parse().unwrap();
+        assert!(still_active_address(v6_a, v6_b));
+        assert!(!still_active_address(v6_a, v6_other));
+
+        let sub1 = Message::request(DCM_ACTIVATE)
+            .with(0x11, 0u32.to_le_bytes())
+            .with(0x12, 1u32.to_le_bytes());
+        let sub2 = Message::request(DCM_ACTIVATE)
+            .with(0x11, 1u32.to_le_bytes())
+            .with(0x12, 2u32.to_le_bytes());
+        assert_eq!(activation_subscription(&sub1), data::SUBSCRIPTION_PRIMARY);
+        assert_eq!(activation_subscription(&sub2), data::SUBSCRIPTION_SECONDARY);
+        let metas = [(1u32, IPV6), (2u32, IPV6)];
+        assert_eq!(share_candidate_indices_for_sub(&metas, 1, Some(IPV6)), vec![0]);
+        assert_eq!(share_candidate_indices_for_sub(&metas, 2, Some(IPV6)), vec![1]);
     }
 
     #[test]
