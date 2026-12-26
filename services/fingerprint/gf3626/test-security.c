@@ -9,7 +9,9 @@
  *  4. Peer executable whitelist validation (rejects (deleted), prefix spoofing, traversal).
  *  5. Storage backup O_TRUNC truncation (no trailing stale ciphertext) and root-only dir check.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
