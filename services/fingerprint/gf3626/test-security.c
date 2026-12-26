@@ -9,7 +9,8 @@
  *  3. Resident serve-mode suppression of GF3626_TA_DIR / GF3626_HAL_SO / GF3626_PROFILE
  *     and profile-2 fallback preservation under serve mode.
  *  4. Peer executable whitelist validation + real cross-process fork()/AF_UNIX/SO_PEERCRED
- *     handshake under zero capabilities (capset CapEff=0/CapPrm=0).
+ *     handshakes matching gf3626-qtee-resident.service (minimal CAP_SYS_PTRACE-only capset)
+ *     and zero-capability (CapEff=0/CapPrm=0) boundary verification.
  *  5. Storage backup O_TRUNC truncation (no trailing stale ciphertext), double-.bak
  *     rejection (foo.bak -> EINVAL), and root-only dir check.
  */
@@ -35,6 +36,7 @@
 #include <unistd.h>
 
 #define GOODIX_NATIVE_GROUP 941003u
+#define CAP_SYS_PTRACE_BIT 19u
 static volatile sig_atomic_t worker_stopping;
 
 #include "../goodix/goodix-authorization.h"
@@ -215,7 +217,7 @@ static void test_serve_mode_env_lockdown(void)
 	printf("PASS [serve_mode_env_lockdown] (including profile-2 fallback under GF3626_PROFILE=evil)\n");
 }
 
-static void drop_all_caps_zero(void)
+static void set_exact_caps_low_mask(uint32_t low_mask)
 {
 	struct {
 		uint32_t version;
@@ -227,6 +229,8 @@ static void drop_all_caps_zero(void)
 		uint32_t inheritable;
 	} data[2];
 	memset(data, 0, sizeof(data));
+	data[0].effective = low_mask;
+	data[0].permitted = low_mask;
 	if (syscall(SYS_capset, &hdr, data) != 0)
 		_exit(21);
 	struct {
@@ -237,8 +241,9 @@ static void drop_all_caps_zero(void)
 	memset(verify, 0xff, sizeof(verify));
 	if (syscall(SYS_capget, &hdr, verify) != 0)
 		_exit(22);
-	if (verify[0].effective != 0 || verify[1].effective != 0 ||
-	    verify[0].permitted != 0 || verify[1].permitted != 0)
+	if (verify[0].effective != low_mask || verify[1].effective != 0 ||
+	    verify[0].permitted != low_mask || verify[1].permitted != 0 ||
+	    verify[0].inheritable != 0 || verify[1].inheritable != 0)
 		_exit(23);
 }
 
@@ -259,26 +264,15 @@ static char connect_and_read_verdict(const char *sock_path)
 	return n == 1 ? ch : '?';
 }
 
-static void test_cross_process_peer_exe_zero_caps(void)
+static pid_t spawn_peer_check_server(const char *sock_path, uint32_t cap_mask,
+				     int num_clients, int ready_pipe[2])
 {
-	char dir[] = "/tmp/gf3626-sec-ipc-XXXXXX";
-	assert(mkdtemp(dir) != NULL);
-	assert(chmod(dir, 0700) == 0);
-
-	char sock_path[100];
-	int sn = snprintf(sock_path, sizeof(sock_path), "%s/worker.sock", dir);
-	assert(sn > 0 && (size_t)sn < sizeof(sock_path));
-
-	int ready_pipe[2];
-	assert(pipe(ready_pipe) == 0);
-
 	pid_t srv = fork();
 	assert(srv >= 0);
 	if (srv == 0) {
 		alarm(10);
 		close(ready_pipe[0]);
-		/* Simulate gf3626-qtee-resident.service: CapEff=0/CapPrm=0 and PR_SET_DUMPABLE=0. */
-		drop_all_caps_zero();
+		set_exact_caps_low_mask(cap_mask);
 		if (prctl(PR_SET_DUMPABLE, 0) != 0)
 			_exit(24);
 
@@ -296,7 +290,7 @@ static void test_cross_process_peer_exe_zero_caps(void)
 			_exit(27);
 		close(ready_pipe[1]);
 
-		for (int i = 0; i < 3; i++) {
+		for (int i = 0; i < num_clients; i++) {
 			int cfd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
 			if (cfd < 0)
 				_exit(28);
@@ -319,65 +313,159 @@ static void test_cross_process_peer_exe_zero_caps(void)
 		close(lfd);
 		_exit(0);
 	}
-
 	close(ready_pipe[1]);
 	char rdy = 0;
 	assert(read(ready_pipe[0], &rdy, 1) == 1 && rdy == 'R');
 	close(ready_pipe[0]);
+	return srv;
+}
 
-	/* Case 1: Authorized client (same exe, dumpable=1, matching resident_client proxy path). */
-	pid_t c1 = fork();
-	assert(c1 >= 0);
-	if (c1 == 0) {
-		alarm(5);
-		char v = connect_and_read_verdict(sock_path);
-		_exit(v == 'Y' ? 0 : 31);
+static void test_cross_process_peer_exe_caps(void)
+{
+	char dir[] = "/tmp/gf3626-sec-ipc-XXXXXX";
+	assert(mkdtemp(dir) != NULL);
+	assert(chmod(dir, 0700) == 0);
+
+	char sock_path[100];
+	int sn = snprintf(sock_path, sizeof(sock_path), "%s/worker.sock", dir);
+	assert(sn > 0 && (size_t)sn < sizeof(sock_path));
+
+	/* Part A: Exact match for gf3626-qtee-resident.service (CAP_SYS_PTRACE only,
+	 * no CAP_SYS_ADMIN, server PR_SET_DUMPABLE=0). Runs when euid==0. */
+	if (geteuid() == 0) {
+		int ready_pipe[2];
+		assert(pipe(ready_pipe) == 0);
+		pid_t srv = spawn_peer_check_server(sock_path, 1u << CAP_SYS_PTRACE_BIT, 3, ready_pipe);
+
+		/* A1: Privileged root client (full CapPrm, dumpable=1, matching resident_client). */
+		pid_t c1 = fork();
+		assert(c1 >= 0);
+		if (c1 == 0) {
+			alarm(5);
+			char v = connect_and_read_verdict(sock_path);
+			_exit(v == 'Y' ? 0 : 31);
+		}
+		int st1 = 0;
+		assert(waitpid(c1, &st1, 0) == c1);
+		assert(WIFEXITED(st1) && WEXITSTATUS(st1) == 0);
+
+		/* A2: Privileged root client even with PR_SET_DUMPABLE=0 succeeds under CAP_SYS_PTRACE. */
+		pid_t c2 = fork();
+		assert(c2 >= 0);
+		if (c2 == 0) {
+			alarm(5);
+			if (prctl(PR_SET_DUMPABLE, 0) != 0)
+				_exit(32);
+			char v = connect_and_read_verdict(sock_path);
+			_exit(v == 'Y' ? 0 : 33);
+		}
+		int st2 = 0;
+		assert(waitpid(c2, &st2, 0) == c2);
+		assert(WIFEXITED(st2) && WEXITSTATUS(st2) == 0);
+
+		/* A3: Unauthorized foreign root executable (/usr/bin/python3) must be rejected. */
+		pid_t c3 = fork();
+		assert(c3 >= 0);
+		if (c3 == 0) {
+			alarm(5);
+			execl("/usr/bin/python3", "python3", "-c",
+			      "import socket, sys; "
+			      "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); "
+			      "s.connect(sys.argv[1]); "
+			      "d = s.recv(1); s.close(); "
+			      "sys.exit(0 if d == b'N' else 41)",
+			      sock_path, (char *)NULL);
+			_exit(42);
+		}
+		int st3 = 0;
+		assert(waitpid(c3, &st3, 0) == c3);
+		assert(WIFEXITED(st3) && WEXITSTATUS(st3) == 0);
+
+		int srv_st = 0;
+		assert(waitpid(srv, &srv_st, 0) == srv);
+		assert(WIFEXITED(srv_st) && WEXITSTATUS(srv_st) == 0);
+		unlink(sock_path);
 	}
-	int st1 = 0;
-	assert(waitpid(c1, &st1, 0) == c1);
-	assert(WIFEXITED(st1) && WEXITSTATUS(st1) == 0);
 
-	/* Case 2: Unauthorized foreign executable (/usr/bin/python3) must be rejected. */
-	pid_t c2 = fork();
-	assert(c2 >= 0);
-	if (c2 == 0) {
+	/* Part B: Zero-capability server (CapEff=0/CapPrm=0) boundary proof:
+	 * - accepts CapPrm=0 + dumpable=1 authorized client
+	 * - rejects unauthorized python3 client
+	 * - rejects CapPrm=0 + PR_SET_DUMPABLE=0 client (proving kernel ptrace_may_access)
+	 * - when euid==0, rejects full-CapPrm root client (proving security/commoncap.c cap_issubset) */
+	int n_zero_clients = (geteuid() == 0) ? 4 : 3;
+	int ready_pipe2[2];
+	assert(pipe(ready_pipe2) == 0);
+	pid_t srv2 = spawn_peer_check_server(sock_path, 0u, n_zero_clients, ready_pipe2);
+
+	/* B1: CapPrm=0 + dumpable=1 authorized client -> accepted */
+	pid_t z1 = fork();
+	assert(z1 >= 0);
+	if (z1 == 0) {
 		alarm(5);
+		set_exact_caps_low_mask(0u);
+		char v = connect_and_read_verdict(sock_path);
+		_exit(v == 'Y' ? 0 : 61);
+	}
+	int zst1 = 0;
+	assert(waitpid(z1, &zst1, 0) == z1);
+	assert(WIFEXITED(zst1) && WEXITSTATUS(zst1) == 0);
+
+	/* B2: Unauthorized python3 client -> rejected */
+	pid_t z2 = fork();
+	assert(z2 >= 0);
+	if (z2 == 0) {
+		alarm(5);
+		set_exact_caps_low_mask(0u);
 		execl("/usr/bin/python3", "python3", "-c",
 		      "import socket, sys; "
 		      "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); "
 		      "s.connect(sys.argv[1]); "
 		      "d = s.recv(1); s.close(); "
-		      "sys.exit(0 if d == b'N' else 41)",
+		      "sys.exit(0 if d == b'N' else 62)",
 		      sock_path, (char *)NULL);
-		_exit(42);
+		_exit(63);
 	}
-	int st2 = 0;
-	assert(waitpid(c2, &st2, 0) == c2);
-	assert(WIFEXITED(st2) && WEXITSTATUS(st2) == 0);
+	int zst2 = 0;
+	assert(waitpid(z2, &zst2, 0) == z2);
+	assert(WIFEXITED(zst2) && WEXITSTATUS(zst2) == 0);
 
-	/* Case 3: Client with PR_SET_DUMPABLE=0 fails readlink under CapEff=0 (proving
-	 * why PR_SET_DUMPABLE=0 must not be set before resident_connect handshake). */
-	pid_t c3 = fork();
-	assert(c3 >= 0);
-	if (c3 == 0) {
+	/* B3: CapPrm=0 + PR_SET_DUMPABLE=0 client -> rejected under CapEff=0 */
+	pid_t z3 = fork();
+	assert(z3 >= 0);
+	if (z3 == 0) {
 		alarm(5);
+		set_exact_caps_low_mask(0u);
 		if (prctl(PR_SET_DUMPABLE, 0) != 0)
-			_exit(51);
+			_exit(64);
 		char v = connect_and_read_verdict(sock_path);
-		_exit(v == 'N' ? 0 : 52);
+		_exit(v == 'N' ? 0 : 65);
 	}
-	int st3 = 0;
-	assert(waitpid(c3, &st3, 0) == c3);
-	assert(WIFEXITED(st3) && WEXITSTATUS(st3) == 0);
+	int zst3 = 0;
+	assert(waitpid(z3, &zst3, 0) == z3);
+	assert(WIFEXITED(zst3) && WEXITSTATUS(zst3) == 0);
 
-	int srv_st = 0;
-	assert(waitpid(srv, &srv_st, 0) == srv);
-	assert(WIFEXITED(srv_st) && WEXITSTATUS(srv_st) == 0);
+	/* B4 (root): Full-CapPrm client fails cap_issubset under CapEff=0 server */
+	if (geteuid() == 0) {
+		pid_t z4 = fork();
+		assert(z4 >= 0);
+		if (z4 == 0) {
+			alarm(5);
+			char v = connect_and_read_verdict(sock_path);
+			_exit(v == 'N' ? 0 : 66);
+		}
+		int zst4 = 0;
+		assert(waitpid(z4, &zst4, 0) == z4);
+		assert(WIFEXITED(zst4) && WEXITSTATUS(zst4) == 0);
+	}
+
+	int srv2_st = 0;
+	assert(waitpid(srv2, &srv2_st, 0) == srv2);
+	assert(WIFEXITED(srv2_st) && WEXITSTATUS(srv2_st) == 0);
 
 	unlink(sock_path);
 	rmdir(dir);
 
-	printf("PASS [cross_process_peer_exe_zero_caps] (CapEff=0 server accepted dumpable=1 peer, rejected python3 & dumpable=0 peer)\n");
+	printf("PASS [cross_process_peer_exe_caps] (CAP_SYS_PTRACE-only service handshake + CapEff=0 boundary verified)\n");
 }
 
 static void test_peer_exe_whitelist(void)
@@ -523,7 +611,7 @@ int main(void)
 	test_trusted_file_boundaries();
 	test_serve_mode_env_lockdown();
 	test_peer_exe_whitelist();
-	test_cross_process_peer_exe_zero_caps();
+	test_cross_process_peer_exe_caps();
 #ifdef TEST_WITH_STORAGE
 	test_storage_backup_trunc_and_dir_owner();
 #endif

@@ -28,7 +28,14 @@ ReadWritePaths=/run/phonewave-fingerprint -/run/fingerprint-enroll
 DevicePolicy=closed
 DeviceAllow=/dev/tee0 rw
 DeviceAllow=/dev/tee_fp rw
-CapabilityBoundingSet=
+# Minimal single capability: CAP_SYS_PTRACE is required by Linux
+# security/commoncap.c:cap_ptrace_access_check() so readlink("/proc/<pid>/exe")
+# succeeds when privileged root peers (fprintd/helper/worker with non-zero
+# CapPrm or PR_SET_DUMPABLE=0) connect to worker.sock. AmbientCapabilities=
+# stays empty because the service runs as root; CAP_SYS_ADMIN and all other
+# capabilities remain dropped.
+CapabilityBoundingSet=CAP_SYS_PTRACE
+AmbientCapabilities=
 UMask=0077
 PrivateTmp=yes
 ProtectKernelTunables=yes
