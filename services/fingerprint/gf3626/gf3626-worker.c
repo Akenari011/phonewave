@@ -49,6 +49,7 @@ static volatile sig_atomic_t worker_stopping;
 
 #include "../goodix/goodix-authorization.h"
 #include "gf3626-packets.h"
+#include "gf3626-security.h"
 
 #ifdef GF3626_QTEE
 #include "gf3626-ta.h"
@@ -301,13 +302,13 @@ static struct qcomtee_param gf_qnew(void)
 	return (struct qcomtee_param){ .attr = QCOMTEE_OBJREF_OUTPUT };
 }
 
-static int gf_load_ta(uint8_t **out, size_t *out_len)
+static int gf_load_ta(bool serve_mode, uint8_t **out, size_t *out_len)
 {
-	const char *loc = getenv(GF_TA_DIR_ENV);
+	const char *loc = gf_resolve_env_path(serve_mode, GF_TA_DIR_ENV, NULL);
 	if (!loc || !*loc)
 		return gf3626_assemble_ta(GF_TA_DIR, GF_TA_NAME, out, out_len);
 	struct stat st;
-	if (!stat(loc, &st) && S_ISREG(st.st_mode))
+	if (!lstat(loc, &st) && S_ISREG(st.st_mode))
 		return gf3626_read_file(loc, out, out_len, GF3626_TA_MAX_SIZE);
 	return gf3626_assemble_ta(loc, GF_TA_NAME, out, out_len);
 }
@@ -316,18 +317,16 @@ static int gf_open_session(struct gf_ctx *g)
 {
 	uint8_t *ta = NULL;
 	size_t ta_len = 0;
-	int rc = gf_load_ta(&ta, &ta_len);
+	int rc = gf_load_ta(g->resident, &ta, &ta_len);
 	if (rc) {
 		fprintf(stderr, "gf3626-worker: load %s TA: %s\n", GF_TA_NAME, strerror(-rc));
 		return rc;
 	}
-	g->profile = 0;
-	const char *profile = getenv(GF_PROFILE_ENV);
-	if (profile && *profile)
-		g->profile = atoi(profile);
+	g->profile = gf_resolve_env_profile(g->resident, GF_PROFILE_ENV);
 
 	g->root = qcomtee_object_root_init(GF_TEE_DEVICE, ioctl, NULL, NULL);
 	if (!g->root) {
+		explicit_bzero(ta, ta_len);
 		free(ta);
 		fprintf(stderr, "gf3626-worker: qcomtee root init failed\n");
 		return -ENODEV;
@@ -341,6 +340,7 @@ static int gf_open_session(struct gf_ctx *g)
 	qcomtee_result_t res = UINT32_MAX;
 	if (qcomtee_object_invoke(g->root, 1, reg, 2, &res) || res || !reg[1].object) {
 		fprintf(stderr, "gf3626-worker: register client env failed res=%d\n", (int32_t)res);
+		explicit_bzero(ta, ta_len);
 		free(ta);
 		gf_close_session(g);
 		return -EACCES;
@@ -353,6 +353,7 @@ static int gf_open_session(struct gf_ctx *g)
 	 * listeners disabled without blocking a read-only probe. */
 	if (gf_storage_start(&g->storage, g->root, g->env)) {
 		fprintf(stderr, "gf3626-worker: storage listeners failed\n");
+		explicit_bzero(ta, ta_len);
 		free(ta);
 		gf_close_session(g);
 		return -EIO;
@@ -363,6 +364,7 @@ static int gf_open_session(struct gf_ctx *g)
 	res = UINT32_MAX;
 	if (qcomtee_object_invoke(g->env, 0, op, 2, &res) || res || !op[1].object) {
 		fprintf(stderr, "gf3626-worker: open QSEEComCompatApp loader failed res=%d\n", (int32_t)res);
+		explicit_bzero(ta, ta_len);
 		free(ta);
 		gf_close_session(g);
 		return -EIO;
@@ -370,11 +372,13 @@ static int gf_open_session(struct gf_ctx *g)
 	g->loader = op[1].object;
 
 	if (qcomtee_memory_object_alloc(ta_len, g->root, &g->app_mem) || !g->app_mem) {
+		explicit_bzero(ta, ta_len);
 		free(ta);
 		gf_close_session(g);
 		return -ENOMEM;
 	}
 	memcpy(qcomtee_memory_object_addr(g->app_mem), ta, ta_len);
+	explicit_bzero(ta, ta_len);
 	free(ta);
 
 	if (qcomtee_memory_object_alloc(GF_SHM_SIZE, g->root, &g->sbuf) || !g->sbuf) {
@@ -683,19 +687,13 @@ static int gf_upload_models(struct gf_ctx *g, const uint8_t *cfg)
 	if (!asp_en && !mistouch)
 		return 0;
 
-	const char *hal_path = getenv(GF_HAL_SO_ENV);
-	if (!hal_path || !*hal_path)
-		hal_path = GF_HAL_SO_PATH;
-	int fd = open(hal_path, O_RDONLY | O_CLOEXEC);
-	if (fd < 0) {
-		fprintf(stderr, "gf3626-worker: open %s: %s\n",
-			hal_path, strerror(errno));
-		return -errno;
-	}
+	const char *hal_path = gf_resolve_env_path(g->resident, GF_HAL_SO_ENV, GF_HAL_SO_PATH);
 	struct stat st;
-	if (fstat(fd, &st) < 0 || st.st_size <= 0 || st.st_size > 64 * 1024 * 1024) {
-		close(fd);
-		return -EINVAL;
+	int fd = gf_open_trusted_ro_file(hal_path, 64 * 1024 * 1024, &st);
+	if (fd < 0) {
+		fprintf(stderr, "gf3626-worker: open trusted %s: %s\n",
+			hal_path, strerror(-fd));
+		return fd;
 	}
 	size_t elen = (size_t)st.st_size;
 	uint8_t *elf = mmap(NULL, elen, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -754,6 +752,7 @@ static int gf_upload_models(struct gf_ctx *g, const uint8_t *cfg)
 				used ? used : msyms[0], rc);
 	}
 
+	explicit_bzero(model, GF_LEN_MODEL_BUF);
 	free(model);
 	munmap(elf, elen);
 	return rc;
@@ -1095,28 +1094,22 @@ static int gf_auth_failed(const char *stage, int rc)
 
 static int gf_authorize(struct gf_ctx *g, uint8_t hat_out[GF_HAT_SIZE])
 {
+	explicit_bzero(hat_out, GF_HAT_SIZE);
 	const char *stage = "pre_invoke";
 	uint8_t pre[GF_LEN_PRE_ENROLL] = { 0 };
 	int st = gf_invoke(g, GF_CMD_PRE_ENROLL, pre, sizeof(pre));
-	if (st != 0)
+	if (st != 0) {
+		explicit_bzero(pre, sizeof(pre));
 		return gf_auth_failed(stage, st < 0 ? st : -EIO);
+	}
 	uint64_t challenge = gf_get64(pre + GF_TA_HDR_SIZE);
+	explicit_bzero(pre, sizeof(pre));
 	if (!challenge)
 		return gf_auth_failed("challenge_missing", -EPROTO);
 
 	int rc;
 #ifdef GF3626_QTEE
-	if (authorization_available()) {
-		stage = "authorization_service";
-		rc = worker_authorize(NULL, challenge, hat_out);
-	} else {
-		/* gfbixi skips HAT HMAC verification when g_config[88] is zero;
-		 * pass a version-0 HAT carrying the real pre_enroll challenge. */
-		memset(hat_out, 0, GF_HAT_SIZE);
-		gf_put64(hat_out + 1, challenge);
-		fprintf(stderr, "gf3626-worker: no hardware gatekeeper socket; proceeding without RPMB/persist\n");
-		rc = 0;
-	}
+	rc = gf_authorize_qtee_token(challenge, hat_out, &stage);
 #else
 	if (authorization_available()) {
 		stage = "authorization_service";
@@ -1125,8 +1118,10 @@ static int gf_authorize(struct gf_ctx *g, uint8_t hat_out[GF_HAT_SIZE])
 		stage = "bridge_control";
 		if (fprintf(g->records, "UFW1 challenge %llu\n",
 			    (unsigned long long)challenge) < 0 ||
-		    fflush(g->records))
+		    fflush(g->records)) {
+			explicit_bzero(hat_out, GF_HAT_SIZE);
 			return gf_auth_failed(stage, -EPIPE);
+		}
 		char line[16];
 		rc = read_control_line(g, line, sizeof(line), 30000);
 		if (!rc && strcmp(line, "hat"))
@@ -1711,13 +1706,18 @@ static int resident_serve(void)
 	g.tee_fd = open(GF_TEE_DEVICE, O_RDWR | O_CLOEXEC);
 	if (g.tee_fd < 0) {
 		fprintf(stderr, "gf3626-worker: open %s: %s\n", GF_TEE_DEVICE, strerror(errno));
+		explicit_bzero(g.irq_buf, GF_LEN_IRQ);
 		free(g.irq_buf);
 		return 1;
 	}
 #endif
 	if (gf_open_session(&g) < 0) {
 		fprintf(stderr, "gf3626-worker: TEE session failed\n");
-		close(g.tee_fd);
+		if (g.tee_fd >= 0) {
+			close(g.tee_fd);
+			g.tee_fd = -1;
+		}
+		explicit_bzero(g.irq_buf, GF_LEN_IRQ);
 		free(g.irq_buf);
 		return 1;
 	}
@@ -1725,7 +1725,11 @@ static int resident_serve(void)
 	if (g.fp_fd < 0) {
 		fprintf(stderr, "gf3626-worker: open %s: %s\n", GF_FP_DEVICE, strerror(errno));
 		gf_close_session(&g);
-		close(g.tee_fd);
+		if (g.tee_fd >= 0) {
+			close(g.tee_fd);
+			g.tee_fd = -1;
+		}
+		explicit_bzero(g.irq_buf, GF_LEN_IRQ);
 		free(g.irq_buf);
 		return 1;
 	}
@@ -1734,7 +1738,11 @@ static int resident_serve(void)
 		gf_power_off(&g);
 		close(g.fp_fd);
 		gf_close_session(&g);
-		close(g.tee_fd);
+		if (g.tee_fd >= 0) {
+			close(g.tee_fd);
+			g.tee_fd = -1;
+		}
+		explicit_bzero(g.irq_buf, GF_LEN_IRQ);
 		free(g.irq_buf);
 		return 1;
 	}
@@ -1744,7 +1752,11 @@ static int resident_serve(void)
 		gf_power_off(&g);
 		close(g.fp_fd);
 		gf_close_session(&g);
-		close(g.tee_fd);
+		if (g.tee_fd >= 0) {
+			close(g.tee_fd);
+			g.tee_fd = -1;
+		}
+		explicit_bzero(g.irq_buf, GF_LEN_IRQ);
 		free(g.irq_buf);
 		return 1;
 	}
@@ -1755,6 +1767,7 @@ static int resident_serve(void)
 	bool bound = false;
 	int ret = 1;
 
+	(void)umask(0077);
 	unlink(GF_SOCKET);
 	if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) || lstat(GF_SOCKET, &owned))
 		goto done;
@@ -1786,7 +1799,10 @@ static int resident_serve(void)
 		struct ucred peer;
 		socklen_t psz = sizeof(peer);
 		if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &psz) ||
-		    psz != sizeof(peer) || peer.uid) {
+		    psz != sizeof(peer) || peer.uid || peer.pid <= 1 ||
+		    !gf_peer_exe_allowed(peer.pid)) {
+			fprintf(stderr, "gf3626-worker: rejected unauthorized peer uid=%u pid=%ld\n",
+				(unsigned)peer.uid, (long)peer.pid);
 			close(client);
 			continue;
 		}
@@ -1856,8 +1872,11 @@ done:
 	if (g.fp_fd >= 0)
 		close(g.fp_fd);
 	gf_close_session(&g);
-	if (g.tee_fd >= 0)
+	if (g.tee_fd >= 0) {
 		close(g.tee_fd);
+		g.tee_fd = -1;
+	}
+	explicit_bzero(g.irq_buf, GF_LEN_IRQ);
 	free(g.irq_buf);
 	return ret;
 }
@@ -2021,6 +2040,7 @@ int main(int argc, char **argv)
 	g.tee_fd = open(GF_TEE_DEVICE, O_RDWR | O_CLOEXEC);
 	if (g.tee_fd < 0) {
 		fprintf(stderr, "gf3626-worker: open %s: %s\n", GF_TEE_DEVICE, strerror(errno));
+		explicit_bzero(g.irq_buf, GF_LEN_IRQ);
 		free(g.irq_buf);
 		fclose(records);
 		return 1;
@@ -2043,8 +2063,11 @@ int main(int argc, char **argv)
 		close(g.fp_fd);
 	}
 	gf_close_session(&g);
-	if (g.tee_fd >= 0)
+	if (g.tee_fd >= 0) {
 		close(g.tee_fd);
+		g.tee_fd = -1;
+	}
+	explicit_bzero(g.irq_buf, GF_LEN_IRQ);
 	free(g.irq_buf);
 	if (fclose(records))
 		rc = -EPIPE;

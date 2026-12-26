@@ -1,0 +1,8 @@
+[Unit]
+Description=Xiaomi MIX Flip 2 (bixi) CS35L43 speaker DSP protection
+After=alsa-restore.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/phonewave/bixi-speakers
+RemainAfterExit=yes

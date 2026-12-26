@@ -1,0 +1,3 @@
+# The three CS35L43 amplifiers belong to the sound card: arm DSP protection
+# once the card registers, after alsa-utils restores its state.
+ACTION=="add", SUBSYSTEM=="sound", KERNEL=="card*", ATTR{id}=="Xiaomi-MIX-Flip-2", TAG+="systemd", ENV{SYSTEMD_WANTS}+="bixi-speakers.service"

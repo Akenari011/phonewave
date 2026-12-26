@@ -13,6 +13,7 @@
 
 #include <dirent.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 /* Both SDK header families define these diagnostic macros. */
@@ -39,9 +40,11 @@ struct gf_storage_listener {
 };
 
 struct gf_storage {
+	struct qcomtee_object *root;
 	struct qcomtee_object *registration;
 	struct gf_storage_listener *listeners[2];
 	pthread_t worker;
+	atomic_int stopping;
 	int started, initialized, dir_fd;
 	int files[GF_STORAGE_HANDLES];
 	unsigned char writable[GF_STORAGE_HANDLES];
@@ -524,7 +527,7 @@ static int gf_storage_backup(struct gf_storage *s, int source, const char *name)
 		errno = ENAMETOOLONG;
 		return -1;
 	}
-	int target = gf_storage_open_mapped(s, backup, O_RDWR | O_CREAT);
+	int target = gf_storage_open_mapped(s, backup, O_RDWR | O_CREAT | O_TRUNC);
 	if (target < 0)
 		return -1;
 	uint8_t buffer[4096];
@@ -560,13 +563,37 @@ static int gf_storage_backup(struct gf_storage *s, int source, const char *name)
 
 /* GPFS: legacy 0..3 and data/persist 4..11 map by cmd % 4 to read/write/
  * remove/rename; 12 is GPFS_VERSION. Error responses carry positive errno. */
+struct gf_storage_gp_cleanup {
+	unsigned char *req;
+	size_t size;
+	int fd;
+};
+
+static void gf_storage_gp_cleanup_run(void *arg)
+{
+	struct gf_storage_gp_cleanup *gc = arg;
+	if (gc->fd >= 0) {
+		close(gc->fd);
+		gc->fd = -1;
+	}
+	if (gc->req) {
+		explicit_bzero(gc->req, gc->size);
+		free(gc->req);
+		gc->req = NULL;
+	}
+}
+
 static int gf_storage_gp(struct gf_storage_listener *l)
 {
+	int old_cancel = 0;
+	(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
 	struct gf_storage *s = l->storage;
 	void *mem = qcomtee_memory_object_addr(l->memory);
 	size_t size = l->size;
-	if (size < 4)
+	if (size < 4) {
+		(void)pthread_setcancelstate(old_cancel, NULL);
 		return 2;
+	}
 	uint32_t cmd;
 	memcpy(&cmd, mem, 4);
 	if (cmd == TZ_GPFS_MSG_CMD_GPFS_VERSION) {
@@ -575,15 +602,22 @@ static int gf_storage_gp(struct gf_storage_listener *l)
 		o->cmd_id = (tz_gpfs_msg_cmd_type)cmd;
 		o->version = 2;
 		o->err = 0;
+		(void)pthread_setcancelstate(old_cancel, NULL);
 		return 0;
 	}
 	if (cmd > 11 || size < sizeof(tz_gpfile_write_req_t)) {
 		fprintf(stderr, "gf3626-storage unsupported GPFS cmd=%#x size=%zu\n", cmd, size);
+		(void)pthread_setcancelstate(old_cancel, NULL);
 		return 2;
 	}
+	struct gf_storage_gp_cleanup gc = { .req = NULL, .size = size, .fd = -1 };
 	unsigned char *req = malloc(size);
-	if (!req)
+	if (!req) {
+		(void)pthread_setcancelstate(old_cancel, NULL);
 		return 2;
+	}
+	gc.req = req;
+	pthread_cleanup_push(gf_storage_gp_cleanup_run, &gc);
 	memcpy(req, mem, size);
 	memset(mem, 0, size);
 	memcpy(mem, &cmd, 4);
@@ -628,6 +662,7 @@ static int gf_storage_gp(struct gf_storage_listener *l)
 		if ((uint64_t)count > remaining)
 			count = (uint32_t)remaining;
 		fd = gf_storage_open_mapped(s, name, op ? (O_RDWR | O_CREAT) : O_RDONLY);
+		gc.fd = fd;
 		if (fd < 0)
 			goto done;
 		uint32_t moved = 0;
@@ -672,15 +707,13 @@ static int gf_storage_gp(struct gf_storage_listener *l)
 		ret = gf_storage_rename(s, name, to_name);
 	}
 done:
-	if (fd >= 0)
-		close(fd);
 	int error = ret ? (errno ? errno : EIO) : 0;
 	((tz_gpfile_err_rsp_t *)(void *)mem)->err = error;
 	if (error)
 		fprintf(stderr, "gf3626-storage GPFS cmd=%#x error=%d offset=%d count=%u cap=%zu size=%zu\n",
 			cmd, error, log_offset, log_count, log_cap, size);
-	explicit_bzero(req, size);
-	free(req);
+	pthread_cleanup_pop(1);
+	(void)pthread_setcancelstate(old_cancel, NULL);
 	return 0;
 }
 
@@ -698,7 +731,10 @@ static qcomtee_result_t gf_storage_dispatch(struct qcomtee_object *object,
 			return 2;
 	struct gf_storage_listener *l =
 		container_of(object, struct gf_storage_listener, callback);
+	int old_cancel = 0;
+	(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
 	int ret = l->id == FILE_SERVICE_ID ? gf_storage_fs(l) : gf_storage_gp(l);
+	(void)pthread_setcancelstate(old_cancel, NULL);
 	/* Output buffers have a capacity but no address; memory object holds
 	 * the reply and l->is64 must stay alive through SUPPL_SEND. */
 	p[0].ubuf.addr = NULL;
@@ -741,11 +777,12 @@ static struct qcomtee_object_ops gf_storage_ops = {
 	.supported = gf_storage_supported,
 };
 
-static void *gf_storage_worker(void *root)
+static void *gf_storage_worker(void *arg)
 {
-	for (;;) {
+	struct gf_storage *s = arg;
+	while (!atomic_load(&s->stopping)) {
 		pthread_testcancel();
-		if (qcomtee_object_process_one((struct qcomtee_object *)root))
+		if (qcomtee_object_process_one(s->root))
 			break;
 	}
 	return NULL;
@@ -756,6 +793,7 @@ static void gf_storage_stop(struct gf_storage *s)
 {
 	if (!s->initialized)
 		return;
+	atomic_store(&s->stopping, 1);
 	if (s->registration) {
 		qcomtee_object_refs_dec(s->registration);
 		s->registration = NULL;
@@ -792,7 +830,7 @@ static int gf_storage_open_dir(const char *path, int create)
 	if (fd < 0)
 		return -1;
 	struct stat st;
-	if (fstat(fd, &st) || !S_ISDIR(st.st_mode) || (st.st_mode & 077)) {
+	if (fstat(fd, &st) || !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 077)) {
 		close(fd);
 		errno = EACCES;
 		return -1;
@@ -827,6 +865,8 @@ static int gf_storage_start(struct gf_storage *s, struct qcomtee_object *root,
 		return 0;
 	}
 
+	s->root = root;
+	atomic_init(&s->stopping, 0);
 	s->initialized = 1;
 	uint32_t id = 87;
 	struct qcomtee_param args[] = { gf_storage_qin(&id, sizeof(id)), gf_storage_qnew() };
@@ -837,7 +877,7 @@ static int gf_storage_start(struct gf_storage *s, struct qcomtee_object *root,
 		goto fail;
 	}
 	s->registration = args[1].object;
-	if (pthread_create(&s->worker, NULL, gf_storage_worker, root)) {
+	if (pthread_create(&s->worker, NULL, gf_storage_worker, s)) {
 		perror("gf3626-storage: pthread_create");
 		goto fail;
 	}

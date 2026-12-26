@@ -1,0 +1,228 @@
+#!/bin/bash
+# Run all three Xiaomi MIX Flip 2 (bixi) CS35L43 amplifiers with Cirrus Halo
+# DSP speaker protection and factory R0 calibration (fail-closed).
+# Amplifiers: B (@40, bottom), TF (@41, top-front), TB (@42, top-back).
+# All three stay muted unless firmware, calibration format, calibration write,
+# and DSP readback all succeed.
+set -euo pipefail
+
+CARD="${BIXI_SPEAKERS_CARD:-Xiaomi-MIX-Flip-2}"
+CAL_FILE="${BIXI_SPEAKERS_CAL:-/var/lib/bixi-speakers/crus_calr.bin}"
+FW_DIR="${BIXI_SPEAKERS_FW_DIR:-/usr/lib/firmware/cirrus}"
+AMIXER_BIN="${BIXI_SPEAKERS_AMIXER:-amixer}"
+CONF_FILE="${BIXI_SPEAKERS_CONF:-/etc/bixi-speakers.conf}"
+
+CAL_MAP="B:0,TF:1,TB:2"
+AMP_GAIN="18"
+PCM_VOL="409"
+
+readonly MAX_SAFE_AMP_GAIN=18
+readonly MAX_SAFE_PCM_VOL=409
+readonly MIN_SAFE_CALR=1
+readonly MAX_SAFE_CALR=65535
+readonly AMPS=(B TF TB)
+
+ARMED=0
+
+c() {
+    "$AMIXER_BIN" -q -c "$CARD" cset name="$1" "$2"
+}
+
+# A firmware control's four bytes, big-endian, as an unsigned integer.
+r() {
+    local b b0 b1 b2 b3
+    b=$("$AMIXER_BIN" -c "$CARD" cget name="$1" | sed -n 's/^  : values=//p')
+    if [[ -z "$b" ]]; then
+        echo "bixi-speakers: failed to read control '$1'" >&2
+        return 1
+    fi
+    IFS=, read -r b0 b1 b2 b3 <<<"$b"
+    if [[ ! "$b0" =~ ^[0-9]+$ || ! "$b1" =~ ^[0-9]+$ || ! "$b2" =~ ^[0-9]+$ || ! "$b3" =~ ^[0-9]+$ ]]; then
+        echo "bixi-speakers: malformed control bytes for '$1': $b" >&2
+        return 1
+    fi
+    echo $(( (b0 << 24) | (b1 << 16) | (b2 << 8) | b3 ))
+}
+
+mute_all() {
+    local a
+    for a in "${AMPS[@]}"; do
+        c "$a AMP Enable Switch" off || true
+        c "$a PCM Source" Zero || true
+    done
+}
+
+cleanup() {
+    if [[ "$ARMED" != "1" ]]; then
+        mute_all
+    fi
+}
+trap cleanup EXIT
+
+# Fail-closed immediately before any validation or firmware load.
+mute_all
+
+# Optional whitelisted key=value config file (never sourced).
+if [[ -e "$CONF_FILE" || -L "$CONF_FILE" ]]; then
+    if [[ -L "$CONF_FILE" || ! -f "$CONF_FILE" || ! -r "$CONF_FILE" ]]; then
+        echo "bixi-speakers: refusing unsafe config file $CONF_FILE" >&2
+        exit 1
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" ]] && continue
+        if [[ "$line" != *=* ]]; then
+            echo "bixi-speakers: malformed config line in $CONF_FILE" >&2
+            exit 1
+        fi
+        key="${line%%=*}"
+        val="${line#*=}"
+        val="${val%\"}"
+        val="${val#\"}"
+        case "$key" in
+            CAL_MAP) CAL_MAP="$val" ;;
+            AMP_GAIN) AMP_GAIN="$val" ;;
+            DIGITAL_PCM_VOLUME) PCM_VOL="$val" ;;
+            CAL_FILE) CAL_FILE="$val" ;;
+            FW_DIR) FW_DIR="$val" ;;
+            CARD) CARD="$val" ;;
+            *)
+                echo "bixi-speakers: unknown config key '$key' in $CONF_FILE" >&2
+                exit 1
+                ;;
+        esac
+    done < "$CONF_FILE"
+fi
+
+# Explicit environment overrides (highest precedence, still strictly validated).
+if [[ -n "${BIXI_SPEAKERS_CAL_MAP:-}" ]]; then
+    CAL_MAP="$BIXI_SPEAKERS_CAL_MAP"
+fi
+if [[ -n "${BIXI_SPEAKERS_AMP_GAIN:-}" ]]; then
+    AMP_GAIN="$BIXI_SPEAKERS_AMP_GAIN"
+fi
+if [[ -n "${BIXI_SPEAKERS_PCM_VOL:-}" ]]; then
+    PCM_VOL="$BIXI_SPEAKERS_PCM_VOL"
+fi
+
+# Validate hard safety gain/volume ceilings.
+if [[ ! "$AMP_GAIN" =~ ^[0-9]+$ ]] || (( AMP_GAIN < 0 || AMP_GAIN > MAX_SAFE_AMP_GAIN )); then
+    echo "bixi-speakers: unsafe Amp Gain '$AMP_GAIN' (allowed 0..$MAX_SAFE_AMP_GAIN)" >&2
+    exit 1
+fi
+if [[ ! "$PCM_VOL" =~ ^[0-9]+$ ]] || (( PCM_VOL < 0 || PCM_VOL > MAX_SAFE_PCM_VOL )); then
+    echo "bixi-speakers: unsafe Digital PCM Volume '$PCM_VOL' (allowed 0..$MAX_SAFE_PCM_VOL)" >&2
+    exit 1
+fi
+
+# Parse and strictly validate 3-channel slot mapping (bijection {B,TF,TB} -> {0,1,2}).
+declare -A SLOT_MAP=()
+declare -A USED_SLOTS=()
+IFS=, read -r -a map_entries <<<"$CAL_MAP"
+if (( ${#map_entries[@]} != 3 )); then
+    echo "bixi-speakers: CAL_MAP must define exactly 3 entries, got '$CAL_MAP'" >&2
+    exit 1
+fi
+for entry in "${map_entries[@]}"; do
+    if [[ ! "$entry" =~ ^(B|TF|TB):([0-2])$ ]]; then
+        echo "bixi-speakers: invalid CAL_MAP entry '$entry'" >&2
+        exit 1
+    fi
+    amp="${BASH_REMATCH[1]}"
+    slot="${BASH_REMATCH[2]}"
+    if [[ -n "${SLOT_MAP[$amp]:-}" || -n "${USED_SLOTS[$slot]:-}" ]]; then
+        echo "bixi-speakers: duplicate amplifier or slot in CAL_MAP '$CAL_MAP'" >&2
+        exit 1
+    fi
+    SLOT_MAP["$amp"]="$slot"
+    USED_SLOTS["$slot"]=1
+done
+for a in "${AMPS[@]}"; do
+    if [[ -z "${SLOT_MAP[$a]:-}" ]]; then
+        echo "bixi-speakers: missing amplifier '$a' in CAL_MAP '$CAL_MAP'" >&2
+        exit 1
+    fi
+done
+
+# Verify all required Cirrus DSP protection firmware and per-amp tuning files exist and are readable.
+readonly REQUIRED_FW=(
+    "cs35l43-dsp1-spk-prot-xiaomi-bixi.wmfw"
+    "cs35l43-dsp1-spk-prot-xiaomi-bixi-b.bin"
+    "cs35l43-dsp1-spk-prot-xiaomi-bixi-tf.bin"
+    "cs35l43-dsp1-spk-prot-xiaomi-bixi-tb.bin"
+)
+for fw in "${REQUIRED_FW[@]}"; do
+    fw_path="$FW_DIR/$fw"
+    if [[ ! -f "$fw_path" || ! -r "$fw_path" || ! -s "$fw_path" ]]; then
+        echo "bixi-speakers: missing or unreadable firmware $fw_path" >&2
+        exit 1
+    fi
+done
+
+# Strictly validate private read-only copy of crus_calr.bin (regular non-symlink, exact 12 bytes).
+if [[ -L "$CAL_FILE" || ! -f "$CAL_FILE" || ! -r "$CAL_FILE" ]]; then
+    echo "bixi-speakers: invalid or missing calibration file $CAL_FILE (must be regular non-symlink)" >&2
+    exit 1
+fi
+cal_size=$(stat -c '%s' "$CAL_FILE")
+if [[ "$cal_size" != "12" ]]; then
+    echo "bixi-speakers: invalid calibration file size $cal_size (expected exact 12 bytes for 3 amps)" >&2
+    exit 1
+fi
+
+# Decode and validate all 3 little-endian uint32 R0 values before touching DSP controls.
+declare -A AMP_CALR=()
+for a in "${AMPS[@]}"; do
+    slot="${SLOT_MAP[$a]}"
+    calr=$(od -An -tu4 -j $((slot * 4)) -N4 "$CAL_FILE" | tr -d '[:space:]')
+    if [[ ! "$calr" =~ ^[0-9]+$ ]] || (( calr < MIN_SAFE_CALR || calr > MAX_SAFE_CALR )); then
+        echo "bixi-speakers: out-of-range calibration R0='$calr' for $a (slot $slot)" >&2
+        exit 1
+    fi
+    AMP_CALR["$a"]="$calr"
+done
+
+# Load Protection firmware on all 3 amplifiers.
+for a in "${AMPS[@]}"; do
+    c "$a DSP1 Firmware" Protection
+    c "$a DSP1 Preload Switch" on
+done
+
+# Ensure SECONDARY_TDM_RX_0 route and per-amp TDM slot positions match bixi DTS.
+c "SECONDARY_TDM_RX_0 Audio Mixer MultiMedia1" on
+c "B ASPRX1 Slot Position" 0
+c "TF ASPRX1 Slot Position" 1
+c "TB ASPRX1 Slot Position" 2
+
+# Inject calibration via CAL_DATA (struct cirrus_amp_cal_data, 20 bytes) and verify DSP readback.
+for a in "${AMPS[@]}"; do
+    calr="${AMP_CALR[$a]}"
+    ambient=$(r "$a DSP1 Protection 5f210 CAL_AMBIENT")
+    if [[ ! "$ambient" =~ ^[0-9]+$ ]] || (( ambient < 0 || ambient > 255 )); then
+        echo "bixi-speakers: invalid CAL_AMBIENT '$ambient' for $a" >&2
+        exit 1
+    fi
+    # struct cirrus_amp_cal_data: calTarget[2] (8B), calTime[2] (8B),
+    # s8 calAmbient (1B), u8 calStatus (1B=1), u16 calR LE (2B).
+    c "$a CAL_DATA" "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,$ambient,1,$((calr & 255)),$(((calr >> 8) & 255))"
+    rb_r=$(r "$a DSP1 Protection 5f210 CAL_R")
+    rb_status=$(r "$a DSP1 Protection 5f210 CAL_STATUS")
+    if [[ "$rb_r" != "$calr" || "$rb_status" != "1" ]]; then
+        echo "bixi-speakers: $a calibration readback mismatch (got R=$rb_r status=$rb_status, expected R=$calr status=1)" >&2
+        exit 1
+    fi
+done
+
+# Only after all 3 amplifiers pass firmware load & calibration readback, arm DSP route & ceilings.
+for a in "${AMPS[@]}"; do
+    c "$a DSP RX1 Source" ASPRX1
+    c "$a DSP RX2 Source" ASPRX1
+    c "$a Amp Gain" "$AMP_GAIN"
+    c "$a Digital PCM Volume" "$PCM_VOL"
+    c "$a PCM Source" DSP
+    c "$a AMP Enable Switch" on
+done
+
+ARMED=1

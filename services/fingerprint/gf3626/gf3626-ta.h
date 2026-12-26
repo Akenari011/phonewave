@@ -23,12 +23,24 @@
 
 static int gf3626_read_file(const char *path, uint8_t **out, size_t *out_len, size_t max)
 {
-	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
 		return -errno;
 	struct stat st;
-	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-	    (size_t)st.st_size > max) {
+	if (fstat(fd, &st) < 0) {
+		int err = -errno;
+		close(fd);
+		return err;
+	}
+	if (!S_ISREG(st.st_mode)) {
+		close(fd);
+		return -EINVAL;
+	}
+	if (st.st_uid != 0 || (st.st_mode & 0022) != 0) {
+		close(fd);
+		return -EPERM;
+	}
+	if (st.st_size <= 0 || (size_t)st.st_size > max) {
 		close(fd);
 		return -EINVAL;
 	}
@@ -43,6 +55,7 @@ static int gf3626_read_file(const char *path, uint8_t **out, size_t *out_len, si
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n <= 0) {
+			explicit_bzero(buf, size);
 			free(buf);
 			close(fd);
 			return -EIO;
@@ -69,18 +82,21 @@ static int gf3626_assemble_ta(const char *dir, const char *name, uint8_t **out, 
 	}
 	if (hlen < sizeof(Elf64_Ehdr) || memcmp(header, ELFMAG, SELFMAG) ||
 	    header[EI_CLASS] != ELFCLASS64 || header[EI_DATA] != ELFDATA2LSB) {
+		explicit_bzero(header, hlen);
 		free(header);
 		return -EINVAL;
 	}
 	const Elf64_Ehdr *eh = (const Elf64_Ehdr *)header;
 	if (eh->e_phentsize != sizeof(Elf64_Phdr) || eh->e_phnum < 1 || eh->e_phnum > 32 ||
 	    eh->e_phoff > hlen || (size_t)eh->e_phnum * sizeof(Elf64_Phdr) > hlen - eh->e_phoff) {
+		explicit_bzero(header, hlen);
 		free(header);
 		return -EINVAL;
 	}
 	Elf64_Phdr ph[32];
 	uint16_t phnum = eh->e_phnum;
 	memcpy(ph, header + eh->e_phoff, (size_t)phnum * sizeof(Elf64_Phdr));
+	explicit_bzero(header, hlen);
 	free(header);
 	uint8_t *seg[32] = { 0 };
 	size_t seg_len[32] = { 0 }, total = 0;
@@ -129,11 +145,16 @@ static int gf3626_assemble_ta(const char *dir, const char *name, uint8_t **out, 
 				memcpy(elf + ph[i].p_offset, seg[i], seg_len[i]);
 		*out = elf;
 		*out_len = total;
-	} else {
+	} else if (elf) {
+		explicit_bzero(elf, total);
 		free(elf);
 	}
-	for (uint16_t i = 0; i < phnum; i++)
-		free(seg[i]);
+	for (uint16_t i = 0; i < phnum; i++) {
+		if (seg[i]) {
+			explicit_bzero(seg[i], seg_len[i]);
+			free(seg[i]);
+		}
+	}
 	return rc;
 }
 
