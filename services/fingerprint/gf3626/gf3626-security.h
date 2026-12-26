@@ -48,11 +48,23 @@ static inline int gf_resolve_env_profile(bool serve_mode, const char *env_name)
 	return atoi(val);
 }
 
+static inline bool gf_allow_profile_fallback(bool serve_mode,
+					     int current_profile,
+					     const char *env_name)
+{
+	if (current_profile != 0)
+		return false;
+	if (serve_mode)
+		return true;
+	const char *val = getenv(env_name);
+	return !val || !*val;
+}
+
 /* Open a trusted read-only regular file owned by root and not group/world writable. */
 static inline int gf_open_trusted_ro_file(const char *path, size_t max_size,
 					  struct stat *st_out)
 {
-	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
 	if (fd < 0)
 		return -errno;
 	struct stat st;

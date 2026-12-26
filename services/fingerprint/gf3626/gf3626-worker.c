@@ -791,7 +791,7 @@ static int gf_ensure_init(struct gf_ctx *g)
 		 * header for gfbixi; if the TA does not answer that layout, try the
 		 * GUM5228-style QSEEComCompatApp envelope (GF3626_PROFILE=2) once
 		 * before giving up. The resident service logs which one worked. */
-		if (g->profile == 0 && !getenv(GF_PROFILE_ENV)) {
+		if (gf_allow_profile_fallback(g->resident, g->profile, GF_PROFILE_ENV)) {
 			fprintf(stderr, "gf3626-worker: detect_sensor failed (status %d); trying profile 2\n", st);
 			g->profile = 2;
 			g->broken = false;
@@ -1796,7 +1796,7 @@ static int resident_serve(void)
 				continue;
 			goto done;
 		}
-		struct ucred peer;
+		struct ucred peer = { .pid = -1, .uid = (uid_t)-1, .gid = (gid_t)-1 };
 		socklen_t psz = sizeof(peer);
 		if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &psz) ||
 		    psz != sizeof(peer) || peer.uid || peer.pid <= 1 ||
@@ -1993,7 +1993,6 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	const char *op = argv[1];
-	(void)prctl(PR_SET_DUMPABLE, 0);
 
 	struct sigaction sa = { 0 };
 	sa.sa_handler = on_signal;
@@ -2002,8 +2001,10 @@ int main(int argc, char **argv)
 	sigaction(SIGHUP, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
 
-	if (!strcmp(op, "serve"))
+	if (!strcmp(op, "serve")) {
+		(void)prctl(PR_SET_DUMPABLE, 0);
 		return resident_serve();
+	}
 
 	int rec_fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 4);
 	if (rec_fd < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
@@ -2014,6 +2015,9 @@ int main(int argc, char **argv)
 		return 2;
 	}
 
+	/* Keep dumpable=1 on the thin resident_client proxy path so the
+	 * zero-capability resident server (CapabilityBoundingSet=) can
+	 * verify /proc/<client_pid>/exe via readlink() without CAP_SYS_PTRACE. */
 	int resident = resident_connect();
 	if (resident >= 0) {
 		const char *id_str = (!strcmp(op, "delete") && argc >= 4) ? argv[3] : NULL;
@@ -2022,6 +2026,8 @@ int main(int argc, char **argv)
 			status = 1;
 		return status ? 1 : 0;
 	}
+
+	(void)prctl(PR_SET_DUMPABLE, 0);
 
 	struct gf_ctx g = {
 		.tee_fd = -1,

@@ -517,7 +517,9 @@ static int gf_storage_fs(struct gf_storage_listener *l)
 /* Backup of an existing private blob before GPFS overwrite. */
 static int gf_storage_backup(struct gf_storage *s, int source, const char *name)
 {
-	if (strstr(name, ".bak.bak")) {
+	size_t nlen = strlen(name);
+	if ((nlen >= 4 && strcmp(name + nlen - 4, ".bak") == 0) ||
+	    strstr(name, ".bak.bak")) {
 		errno = EINVAL;
 		return -1;
 	}

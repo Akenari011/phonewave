@@ -1,5 +1,6 @@
 #!/bin/bash
-# Automated unit tests for bixi-speakers using a stateful mock amixer.
+# Automated unit tests for bixi-speakers using a stateful mock amixer
+# that emits real alsa-utils 1.2.9 "0x%02x" BYTES control values by default.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,6 +46,18 @@ if cmd == "cset":
     val = rest[1]
     with open(log_path, "a") as lf:
         lf.write(f"cset|{card}|{ctl}|{val}\n")
+
+    # Optional one-shot fault injection (e.g. fail TB AMP Enable Switch=on after B/TF armed).
+    fail_ctl = os.environ.get("MOCK_FAIL_ONCE_CTL", "")
+    fail_val = os.environ.get("MOCK_FAIL_ONCE_VAL", "")
+    if fail_ctl and ctl == fail_ctl and (not fail_val or val == fail_val):
+        if not state.get("_FAULT_INJECTED"):
+            state["_FAULT_INJECTED"] = True
+            with open(state_path, "w") as f:
+                json.dump(state, f)
+            print(f"amixer: injected EIO on {ctl}={val}", file=sys.stderr)
+            sys.exit(1)
+
     state[ctl] = val
 
     # Simulate cs35l43_cal_data_put writing XM CAL_R / CAL_STATUS on DSP.
@@ -89,8 +102,12 @@ if cmd == "cget":
     b2 = (v >> 8) & 0xff
     b3 = v & 0xff
     print(f"numid=1,iface=MIXER,name='{ctl}'")
-    print(f"  ; type=BYTES,access=r-------,values=4")
-    print(f"  : values={b0},{b1},{b2},{b3}")
+    print("  ; type=BYTES,access=r-------,values=4")
+    fmt = os.environ.get("MOCK_AMIXER_BYTES_FMT", "hex")
+    if fmt == "dec":
+        print(f"  : values={b0},{b1},{b2},{b3}")
+    else:
+        print(f"  : values=0x{b0:02x},0x{b1:02x},0x{b2:02x},0x{b3:02x}")
     sys.exit(0)
 
 print(f"unsupported mock amixer command: {cmd}", file=sys.stderr)
@@ -123,6 +140,16 @@ for a in ("B", "TF", "TB"):
 PYEOF
 }
 
+assert_no_dsp_firmware_touched() {
+    local log_file="$1"
+    if grep -q "DSP1 Firmware" "$log_file"; then
+        echo "FAIL: DSP1 Firmware was touched despite invalid config!" >&2
+        cat "$log_file" >&2
+        exit 1
+    fi
+}
+
+TOTAL=0
 run_case() {
     local name="$1"
     local expect_rc="$2"
@@ -151,9 +178,10 @@ run_case() {
         echo "FAIL [$name]: expected non-zero rc, got rc=0" >&2
         exit 1
     fi
-    if [[ "$expect_rc" != "0" ]]; then
+    if [[ "$expect_rc" != "0" && -f "$state_file" ]]; then
         assert_all_muted "$state_file"
     fi
+    TOTAL=$((TOTAL + 1))
     echo "PASS [$name] (rc=$rc)"
 }
 
@@ -162,16 +190,15 @@ make_fw_dir "$FW_OK"
 CAL_OK="$TMPDIR/cal_ok.bin"
 write_u32_le "$CAL_OK" 8123 9234 7345
 
-# 1a. Normal 12-byte 3-amp flow
-run_case normal_3amp 0 env \
+# 1a. Normal 12-byte 3-amp flow (default real alsa-utils 0x%02x hex BYTES format)
+run_case normal_3amp_hex 0 env \
     BIXI_SPEAKERS_FW_DIR="$FW_OK" \
     BIXI_SPEAKERS_CAL="$CAL_OK"
 
-python3 - "$TMPDIR/normal_3amp/state.json" "$TMPDIR/normal_3amp/amixer.log" << 'PYEOF'
+python3 - "$TMPDIR/normal_3amp_hex/state.json" "$TMPDIR/normal_3amp_hex/amixer.log" << 'PYEOF'
 import json, sys
 s = json.load(open(sys.argv[1]))
 log = open(sys.argv[2]).read().splitlines()
-# First 6 operations must mute all 3 amps before doing anything else.
 assert log[0] == "cset|Xiaomi-MIX-Flip-2|B AMP Enable Switch|off"
 assert log[1] == "cset|Xiaomi-MIX-Flip-2|B PCM Source|Zero"
 assert log[2] == "cset|Xiaomi-MIX-Flip-2|TF AMP Enable Switch|off"
@@ -192,7 +219,13 @@ for a, r in expected_r.items():
     assert s[f"{a} AMP Enable Switch"] == "on"
 PYEOF
 
-# 1b. Custom valid slot mapping via env (TF:0,TB:1,B:2)
+# 1b. Decimal BYTES compatibility case
+run_case decimal_bytes_compat 0 env \
+    MOCK_AMIXER_BYTES_FMT="dec" \
+    BIXI_SPEAKERS_FW_DIR="$FW_OK" \
+    BIXI_SPEAKERS_CAL="$CAL_OK"
+
+# 1c. Custom valid slot mapping via env (TF:0,TB:1,B:2)
 run_case custom_slot_map 0 env \
     BIXI_SPEAKERS_FW_DIR="$FW_OK" \
     BIXI_SPEAKERS_CAL="$CAL_OK" \
@@ -274,6 +307,25 @@ run_case readback_cal_status_fail 1 env \
     BIXI_SPEAKERS_CAL="$CAL_OK" \
     MOCK_FAIL_CAL_STATUS_AMP="TB"
 
+# 4c. One-shot failure on TB AMP Enable Switch=on after B/TF armed -> EXIT trap re-mutes all 3
+run_case oneshot_tb_arm_fail_remute 1 env \
+    BIXI_SPEAKERS_FW_DIR="$FW_OK" \
+    BIXI_SPEAKERS_CAL="$CAL_OK" \
+    MOCK_FAIL_ONCE_CTL="TB AMP Enable Switch" \
+    MOCK_FAIL_ONCE_VAL="on"
+
+python3 - "$TMPDIR/oneshot_tb_arm_fail_remute/amixer.log" "$TMPDIR/oneshot_tb_arm_fail_remute/state.json" << 'PYEOF'
+import json, sys
+log = open(sys.argv[1]).read().splitlines()
+s = json.load(open(sys.argv[2]))
+assert "cset|Xiaomi-MIX-Flip-2|B AMP Enable Switch|on" in log
+assert "cset|Xiaomi-MIX-Flip-2|TF AMP Enable Switch|on" in log
+assert "cset|Xiaomi-MIX-Flip-2|TB AMP Enable Switch|on" in log
+for a in ("B", "TF", "TB"):
+    assert s[f"{a} AMP Enable Switch"] == "off", f"{a} not re-muted: {s}"
+    assert s[f"{a} PCM Source"] == "Zero", f"{a} PCM Source not Zero: {s}"
+PYEOF
+
 # 5a. Invalid duplicate slot mapping -> fail-closed muted
 run_case invalid_dup_slot_map 1 env \
     BIXI_SPEAKERS_FW_DIR="$FW_OK" \
@@ -298,4 +350,58 @@ run_case excessive_pcm_vol 1 env \
     BIXI_SPEAKERS_CAL="$CAL_OK" \
     BIXI_SPEAKERS_PCM_VOL="410"
 
-echo "ALL bixi-speakers tests passed (15/15)"
+# 6a. Leading-zero octal fail-open regression: AMP_GAIN=099 & DIGITAL_PCM_VOLUME=0458
+CONF_OCTAL="$TMPDIR/octal_099_0458.conf"
+cat << 'EOF' > "$CONF_OCTAL"
+AMP_GAIN=099
+DIGITAL_PCM_VOLUME=0458
+EOF
+chmod 0644 "$CONF_OCTAL"
+run_case octal_bypass_099_0458 1 env \
+    BIXI_SPEAKERS_CONF="$CONF_OCTAL" \
+    BIXI_SPEAKERS_FW_DIR="$FW_OK" \
+    BIXI_SPEAKERS_CAL="$CAL_OK"
+assert_no_dsp_firmware_touched "$TMPDIR/octal_bypass_099_0458/amixer.log"
+
+# 6b. Leading-zero AMP_GAIN=08 -> fail-closed before DSP1 Firmware
+run_case octal_amp_gain_08 1 env \
+    BIXI_SPEAKERS_FW_DIR="$FW_OK" \
+    BIXI_SPEAKERS_CAL="$CAL_OK" \
+    BIXI_SPEAKERS_AMP_GAIN="08"
+assert_no_dsp_firmware_touched "$TMPDIR/octal_amp_gain_08/amixer.log"
+
+# 6c. Leading-zero AMP_GAIN=020 -> fail-closed before DSP1 Firmware
+run_case octal_amp_gain_020 1 env \
+    BIXI_SPEAKERS_FW_DIR="$FW_OK" \
+    BIXI_SPEAKERS_CAL="$CAL_OK" \
+    BIXI_SPEAKERS_AMP_GAIN="020"
+assert_no_dsp_firmware_touched "$TMPDIR/octal_amp_gain_020/amixer.log"
+
+# 6d. Leading-zero DIGITAL_PCM_VOLUME=09 -> fail-closed before DSP1 Firmware
+run_case octal_pcm_vol_09 1 env \
+    BIXI_SPEAKERS_FW_DIR="$FW_OK" \
+    BIXI_SPEAKERS_CAL="$CAL_OK" \
+    BIXI_SPEAKERS_PCM_VOL="09"
+assert_no_dsp_firmware_touched "$TMPDIR/octal_pcm_vol_09/amixer.log"
+
+# 7a. Invalid CARD characters -> fail-closed without calling amixer with unsafe card
+run_case invalid_card_chars 1 env \
+    BIXI_SPEAKERS_CARD='bad;id' \
+    BIXI_SPEAKERS_FW_DIR="$FW_OK" \
+    BIXI_SPEAKERS_CAL="$CAL_OK"
+if [[ -f "$TMPDIR/invalid_card_chars/amixer.log" ]]; then
+    echo "FAIL [invalid_card_chars]: amixer was invoked with unsafe CARD!" >&2
+    exit 1
+fi
+
+# 7b. Group-writable config file -> fail-closed
+CONF_GW="$TMPDIR/group_writable.conf"
+printf 'AMP_GAIN=16\n' > "$CONF_GW"
+chmod 0664 "$CONF_GW"
+run_case group_writable_conf 1 env \
+    BIXI_SPEAKERS_CONF="$CONF_GW" \
+    BIXI_SPEAKERS_FW_DIR="$FW_OK" \
+    BIXI_SPEAKERS_CAL="$CAL_OK"
+assert_no_dsp_firmware_touched "$TMPDIR/group_writable_conf/amixer.log"
+
+echo "ALL bixi-speakers tests passed ($TOTAL/$TOTAL)"

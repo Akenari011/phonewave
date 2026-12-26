@@ -23,32 +23,66 @@ readonly MAX_SAFE_CALR=65535
 readonly AMPS=(B TF TB)
 
 ARMED=0
+SAFE_CARD=""
+
+is_valid_card() {
+    [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]]
+}
 
 c() {
     "$AMIXER_BIN" -q -c "$CARD" cset name="$1" "$2"
 }
 
 # A firmware control's four bytes, big-endian, as an unsigned integer.
+# Supports real alsa-utils amixer hex output ("0x%02x,0x%02x,0x%02x,0x%02x")
+# as well as strict non-leading-zero decimal bytes (0..255).
 r() {
-    local b b0 b1 b2 b3
+    local b tok val
+    local -a raw_bytes parsed_bytes=()
     b=$("$AMIXER_BIN" -c "$CARD" cget name="$1" | sed -n 's/^  : values=//p')
     if [[ -z "$b" ]]; then
         echo "bixi-speakers: failed to read control '$1'" >&2
         return 1
     fi
-    IFS=, read -r b0 b1 b2 b3 <<<"$b"
-    if [[ ! "$b0" =~ ^[0-9]+$ || ! "$b1" =~ ^[0-9]+$ || ! "$b2" =~ ^[0-9]+$ || ! "$b3" =~ ^[0-9]+$ ]]; then
+    if [[ "$b" == *, || "$b" == ,* ]]; then
         echo "bixi-speakers: malformed control bytes for '$1': $b" >&2
         return 1
     fi
-    echo $(( (b0 << 24) | (b1 << 16) | (b2 << 8) | b3 ))
+    IFS=, read -r -a raw_bytes <<<"$b"
+    if (( ${#raw_bytes[@]} != 4 )); then
+        echo "bixi-speakers: malformed control bytes for '$1': $b" >&2
+        return 1
+    fi
+    for tok in "${raw_bytes[@]}"; do
+        if [[ "$tok" =~ ^0[xX]([0-9a-fA-F]{1,2})$ ]]; then
+            val=$(( 16#${BASH_REMATCH[1]} ))
+        elif [[ "$tok" =~ ^(0|[1-9][0-9]{0,2})$ ]]; then
+            val=$(( 10#$tok ))
+        else
+            echo "bixi-speakers: malformed control bytes for '$1': $b" >&2
+            return 1
+        fi
+        if (( val < 0 || val > 255 )); then
+            echo "bixi-speakers: out-of-range control byte for '$1': $b" >&2
+            return 1
+        fi
+        parsed_bytes+=("$val")
+    done
+    echo $(( (parsed_bytes[0] << 24) | (parsed_bytes[1] << 16) | (parsed_bytes[2] << 8) | parsed_bytes[3] ))
 }
 
 mute_all() {
+    local target_card="$CARD"
+    if ! is_valid_card "$target_card"; then
+        target_card="$SAFE_CARD"
+    fi
+    if [[ -z "$target_card" ]] || ! is_valid_card "$target_card"; then
+        return 0
+    fi
     local a
     for a in "${AMPS[@]}"; do
-        c "$a AMP Enable Switch" off || true
-        c "$a PCM Source" Zero || true
+        "$AMIXER_BIN" -q -c "$target_card" cset name="$a AMP Enable Switch" off || true
+        "$AMIXER_BIN" -q -c "$target_card" cset name="$a PCM Source" Zero || true
     done
 }
 
@@ -59,6 +93,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if ! is_valid_card "$CARD"; then
+    echo "bixi-speakers: unsafe ALSA card name '$CARD'" >&2
+    exit 1
+fi
+SAFE_CARD="$CARD"
+
 # Fail-closed immediately before any validation or firmware load.
 mute_all
 
@@ -66,6 +106,16 @@ mute_all
 if [[ -e "$CONF_FILE" || -L "$CONF_FILE" ]]; then
     if [[ -L "$CONF_FILE" || ! -f "$CONF_FILE" || ! -r "$CONF_FILE" ]]; then
         echo "bixi-speakers: refusing unsafe config file $CONF_FILE" >&2
+        exit 1
+    fi
+    conf_mode=$(stat -c '%a' "$CONF_FILE")
+    conf_uid=$(stat -c '%u' "$CONF_FILE")
+    if [[ ! "$conf_mode" =~ ^[0-7]{3,4}$ ]] || (( (8#$conf_mode & 8#022) != 0 )); then
+        echo "bixi-speakers: refusing group/world-writable config file $CONF_FILE (mode $conf_mode)" >&2
+        exit 1
+    fi
+    if [[ "$(id -u)" == "0" && "$conf_uid" != "0" ]]; then
+        echo "bixi-speakers: refusing non-root owned config file $CONF_FILE (uid $conf_uid)" >&2
         exit 1
     fi
     while IFS= read -r line || [[ -n "$line" ]]; do
@@ -96,6 +146,15 @@ if [[ -e "$CONF_FILE" || -L "$CONF_FILE" ]]; then
     done < "$CONF_FILE"
 fi
 
+if ! is_valid_card "$CARD"; then
+    echo "bixi-speakers: unsafe ALSA card name '$CARD'" >&2
+    exit 1
+fi
+if [[ "$CARD" != "$SAFE_CARD" ]]; then
+    SAFE_CARD="$CARD"
+    mute_all
+fi
+
 # Explicit environment overrides (highest precedence, still strictly validated).
 if [[ -n "${BIXI_SPEAKERS_CAL_MAP:-}" ]]; then
     CAL_MAP="$BIXI_SPEAKERS_CAL_MAP"
@@ -107,12 +166,21 @@ if [[ -n "${BIXI_SPEAKERS_PCM_VOL:-}" ]]; then
     PCM_VOL="$BIXI_SPEAKERS_PCM_VOL"
 fi
 
-# Validate hard safety gain/volume ceilings.
-if [[ ! "$AMP_GAIN" =~ ^[0-9]+$ ]] || (( AMP_GAIN < 0 || AMP_GAIN > MAX_SAFE_AMP_GAIN )); then
+# Validate hard safety gain/volume ceilings (strict non-leading-zero base-10).
+if [[ ! "$AMP_GAIN" =~ ^(0|[1-9][0-9]*)$ ]]; then
     echo "bixi-speakers: unsafe Amp Gain '$AMP_GAIN' (allowed 0..$MAX_SAFE_AMP_GAIN)" >&2
     exit 1
 fi
-if [[ ! "$PCM_VOL" =~ ^[0-9]+$ ]] || (( PCM_VOL < 0 || PCM_VOL > MAX_SAFE_PCM_VOL )); then
+if (( 10#$AMP_GAIN < 0 || 10#$AMP_GAIN > MAX_SAFE_AMP_GAIN )); then
+    echo "bixi-speakers: unsafe Amp Gain '$AMP_GAIN' (allowed 0..$MAX_SAFE_AMP_GAIN)" >&2
+    exit 1
+fi
+
+if [[ ! "$PCM_VOL" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    echo "bixi-speakers: unsafe Digital PCM Volume '$PCM_VOL' (allowed 0..$MAX_SAFE_PCM_VOL)" >&2
+    exit 1
+fi
+if (( 10#$PCM_VOL < 0 || 10#$PCM_VOL > MAX_SAFE_PCM_VOL )); then
     echo "bixi-speakers: unsafe Digital PCM Volume '$PCM_VOL' (allowed 0..$MAX_SAFE_PCM_VOL)" >&2
     exit 1
 fi
@@ -176,8 +244,12 @@ fi
 declare -A AMP_CALR=()
 for a in "${AMPS[@]}"; do
     slot="${SLOT_MAP[$a]}"
-    calr=$(od -An -tu4 -j $((slot * 4)) -N4 "$CAL_FILE" | tr -d '[:space:]')
-    if [[ ! "$calr" =~ ^[0-9]+$ ]] || (( calr < MIN_SAFE_CALR || calr > MAX_SAFE_CALR )); then
+    calr=$(od -An -tu4 -j $((10#$slot * 4)) -N4 "$CAL_FILE" | tr -d '[:space:]')
+    if [[ ! "$calr" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        echo "bixi-speakers: out-of-range calibration R0='$calr' for $a (slot $slot)" >&2
+        exit 1
+    fi
+    if (( 10#$calr < MIN_SAFE_CALR || 10#$calr > MAX_SAFE_CALR )); then
         echo "bixi-speakers: out-of-range calibration R0='$calr' for $a (slot $slot)" >&2
         exit 1
     fi
@@ -200,13 +272,17 @@ c "TB ASPRX1 Slot Position" 2
 for a in "${AMPS[@]}"; do
     calr="${AMP_CALR[$a]}"
     ambient=$(r "$a DSP1 Protection 5f210 CAL_AMBIENT")
-    if [[ ! "$ambient" =~ ^[0-9]+$ ]] || (( ambient < 0 || ambient > 255 )); then
+    if [[ ! "$ambient" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        echo "bixi-speakers: invalid CAL_AMBIENT '$ambient' for $a" >&2
+        exit 1
+    fi
+    if (( 10#$ambient < 0 || 10#$ambient > 255 )); then
         echo "bixi-speakers: invalid CAL_AMBIENT '$ambient' for $a" >&2
         exit 1
     fi
     # struct cirrus_amp_cal_data: calTarget[2] (8B), calTime[2] (8B),
     # s8 calAmbient (1B), u8 calStatus (1B=1), u16 calR LE (2B).
-    c "$a CAL_DATA" "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,$ambient,1,$((calr & 255)),$(((calr >> 8) & 255))"
+    c "$a CAL_DATA" "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,$ambient,1,$((10#$calr & 255)),$(((10#$calr >> 8) & 255))"
     rb_r=$(r "$a DSP1 Protection 5f210 CAL_R")
     rb_status=$(r "$a DSP1 Protection 5f210 CAL_STATUS")
     if [[ "$rb_r" != "$calr" || "$rb_status" != "1" ]]; then
