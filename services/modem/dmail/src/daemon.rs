@@ -19,7 +19,7 @@ use futures_lite::{StreamExt, future};
 
 use crate::bus::{self, Bus, Command, Error, LocationProps, ModemProps, Reply, now};
 use crate::config::{self, Device, Settings};
-use crate::ims::{self, Registration};
+use crate::ims::{self, Registration, Report as ImsReport};
 use crate::netlink::{self, Netlink, RouteWatch};
 use crate::qmi::{self, Client, Message, service};
 use crate::qrtr::{self, Addr, Event as QrtrEvent, Lookup, Service};
@@ -71,24 +71,45 @@ const VOICE_PREF_DEBOUNCE: Duration = Duration::from_secs(2);
 const SECONDARY_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
 const FIVEGA_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
 const FIVEGA_HOLD_WINDOW: Duration = Duration::from_secs(25);
-/// Hold VOICE_CENTRIC briefly whenever an IMS registration attempt starts or
-/// reopens so a Qualcomm modem sitting in DATA_CENTRIC wakes its IMS stack and
-/// sends DCM_ACTIVATE; fall back to DATA_CENTRIC once the wake window expires
-/// if still unregistered so a SIM without VoLTE does not stay on LTE.
-const IMS_VOICE_WAKE_WINDOW: Duration = Duration::from_secs(40);
+/// Hold VOICE_CENTRIC briefly whenever an IMS registration attempt starts,
+/// reopens, or reattaches so a Qualcomm modem sitting in DATA_CENTRIC wakes its
+/// IMS stack and sends DCM_ACTIVATE; fall back to DATA_CENTRIC once the wake
+/// window expires if neither IMSA registration nor an `ims` bearer is active.
+const IMS_VOICE_WAKE_WINDOW: Duration = Duration::from_secs(75);
 
+#[cfg(test)]
 fn voice_preference_for_ims(ims: Registration) -> network::VoicePreference {
     network::wanted_voice_preference(ims == Registration::Registered)
 }
 
+#[cfg(test)]
 fn voice_preference_for_ims_at(
     ims: Registration,
     wake_until: Option<Instant>,
     now: Instant,
 ) -> network::VoicePreference {
+    voice_preference_for_slot_at(ims, false, wake_until, now)
+}
+
+fn effective_slot_ims(ims: Registration, has_bearer: bool) -> Registration {
+    if ims == Registration::Registered || has_bearer {
+        Registration::Registered
+    } else {
+        ims
+    }
+}
+
+fn voice_preference_for_slot_at(
+    ims: Registration,
+    has_bearer: bool,
+    wake_until: Option<Instant>,
+    now: Instant,
+) -> network::VoicePreference {
     let wake_active = ims == Registration::Registering
         && wake_until.is_some_and(|until| now < until);
-    network::wanted_voice_preference(ims == Registration::Registered || wake_active)
+    network::wanted_voice_preference(
+        ims == Registration::Registered || has_bearer || wake_active,
+    )
 }
 
 fn should_send_voice_preference(
@@ -139,8 +160,9 @@ enum Event {
     Voice(Message),
     Voice2(Message),
     Gnss(Message),
-    Ims(Registration),
+    Ims(ImsReport),
     ImsWakeTimeout,
+    SecImsWakeTimeout,
     /// The IPv4 routing table changed.
     Routes,
     Command(Command),
@@ -478,9 +500,16 @@ impl Daemon<'_> {
             dns_default: None,
             calls: Vec::new(),
             ims: Registration::Off,
+            ims_has_bearer: false,
             ims_wake_until: None,
             _ims_wake_task: None,
             voice_pref_sent: None,
+            sec_ims: Registration::Off,
+            sec_ims_has_bearer: false,
+            sec_ims_wake_until: None,
+            _sec_ims_wake_task: None,
+            sec_voice_pref_sent: None,
+            ims_wake_tx: None,
             shown: None,
             gnss: None,
             events,
@@ -547,8 +576,12 @@ impl Daemon<'_> {
                 Event::Voice(msg) => life.on_voice(self, msg).await,
                 Event::Voice2(msg) => life.on_voice_secondary(self, msg).await,
                 Event::Gnss(msg) => life.on_gnss(self, msg).await,
-                Event::Ims(r) => life.on_ims(self, &mut props, r).await,
+                Event::Ims(rep) => life.on_ims_report(self, &mut props, rep).await,
                 Event::ImsWakeTimeout => life.hold_voice_preference().await,
+                Event::SecImsWakeTimeout => {
+                    life.hold_secondary_voice_preference().await;
+                    life.sync_modem_props(self, &mut props);
+                }
                 Event::Routes => life.follow_routes(self).await,
                 Event::Command(Command::Restart(reply)) => {
                     if !life.calls.is_empty() || !life.secondary_calls.is_empty() {
@@ -1471,11 +1504,18 @@ struct Life {
     /// The modem's calls.
     calls: Vec<Tracked>,
     ims: Registration,
+    ims_has_bearer: bool,
     ims_wake_until: Option<Instant>,
     _ims_wake_task: Option<Task<()>>,
     /// Last voice preference written by `hold_voice_preference`, to debounce
     /// repeated identical updates during indication storms.
     voice_pref_sent: Option<(Instant, network::VoicePreference)>,
+    sec_ims: Registration,
+    sec_ims_has_bearer: bool,
+    sec_ims_wake_until: Option<Instant>,
+    _sec_ims_wake_task: Option<Task<()>>,
+    sec_voice_pref_sent: Option<(Instant, network::VoicePreference)>,
+    ims_wake_tx: Option<Sender<()>>,
     /// The network type last published, to log changes in the serving radios
     /// or NR5G state even when Modem1.Technology stays the same.
     shown: Option<network::Shown>,
@@ -1723,9 +1763,11 @@ impl Life {
                 return;
             }
         };
-        let want = network::wanted_voice_preference(false);
-        if let Err(e) = network::set_voice_preference(&nas, &want).await {
-            log(format!("DSDS: secondary voice preference: {e}"));
+        if d.device.ims.is_none() {
+            let want = network::wanted_voice_preference(false);
+            if let Err(e) = network::set_voice_preference(&nas, &want).await {
+                log(format!("DSDS: secondary voice preference: {e}"));
+            }
         }
         let tasks = vec![
             forward_secondary(d.ex, nas.clone(), Event::Nas2, self.events.clone()),
@@ -1745,6 +1787,15 @@ impl Life {
             _tasks: tasks,
         });
         log(format!("DSDS: secondary SIM {slot} bound for standby"));
+        if d.device.ims.is_some() {
+            self.sec_voice_pref_sent = None;
+            if self.sec_ims == Registration::Off {
+                self.sec_ims = Registration::Registering;
+            }
+            self.arm_secondary_ims_wake(d);
+            self.hold_secondary_voice_preference().await;
+            self.nudge_ims_wake();
+        }
         if sec_sim == Sim::Ready {
             if let Some(ref sec) = self.secondary {
                 let wms = sec.wms.clone();
@@ -1793,6 +1844,14 @@ impl Life {
         }
         states.sort_by_key(|s| s.0);
         props.sim_states = states;
+        let active_ims = if !d.settings.radio_enabled {
+            Registration::Off
+        } else if self.selected_is_secondary(d) {
+            effective_slot_ims(self.sec_ims, self.sec_ims_has_bearer)
+        } else {
+            effective_slot_ims(self.ims, self.ims_has_bearer)
+        };
+        props.ims = active_ims.as_str().into();
         let active = if self.selected_is_secondary(d) {
             self.secondary.as_ref().map(|s| &s.net)
         } else {
@@ -1960,7 +2019,8 @@ impl Life {
                 }
                 .into();
                 let attached = s.registered() && s.packet_attached();
-                if attached && !self.attached {
+                let pri_newly_attached = attached && !self.attached;
+                if pri_newly_attached {
                     // Attached again: retry at once, with fresh backoff.
                     self.refused = false;
                     self.retry = FIRST_RETRY;
@@ -1988,6 +2048,17 @@ impl Life {
                         }
                     };
                 }
+                if pri_newly_attached
+                    && d.device.ims.is_some()
+                    && effective_slot_ims(self.ims, self.ims_has_bearer) != Registration::Registered
+                {
+                    if self.ims == Registration::Off {
+                        self.ims = Registration::Registering;
+                    }
+                    self.arm_primary_ims_wake(d);
+                    self.hold_voice_preference().await;
+                    self.nudge_ims_wake();
+                }
             }
             Err(e) => log(format!("serving system: {e}")),
         }
@@ -2000,6 +2071,7 @@ impl Life {
         }
         let is_selected = self.selected_is_secondary(d);
         let mut newly_attached = false;
+        let mut sec_newly_attached = false;
         if !d.settings.radio_enabled {
             if let Some(ref mut sec) = self.secondary {
                 sec.net.state = "off".into();
@@ -2068,8 +2140,11 @@ impl Life {
                 }
                 .into();
                 let attached = s.registered() && s.packet_attached();
-                if attached && !sec.net.attached && is_selected {
-                    newly_attached = true;
+                if attached && !sec.net.attached {
+                    sec_newly_attached = true;
+                    if is_selected {
+                        newly_attached = true;
+                    }
                 }
                 sec.net.attached = attached;
                 if was != (sec.net.state.clone(), technology.into(), attached)
@@ -2095,6 +2170,17 @@ impl Life {
             self.refused = false;
             self.retry = FIRST_RETRY;
             self.retry_at = Some(Instant::now());
+        }
+        if sec_newly_attached
+            && d.device.ims.is_some()
+            && effective_slot_ims(self.sec_ims, self.sec_ims_has_bearer) != Registration::Registered
+        {
+            if self.sec_ims == Registration::Off {
+                self.sec_ims = Registration::Registering;
+            }
+            self.arm_secondary_ims_wake(d);
+            self.hold_secondary_voice_preference().await;
+            self.nudge_ims_wake();
         }
         self.sync_modem_props(d, props);
     }
@@ -2247,13 +2333,44 @@ impl Life {
             network::SERVING_SYSTEM | network::SYSTEM_INFO_IND => {
                 self.refresh_secondary_network(d, props).await;
             }
+            network::SELECTION_PREFERENCE => {
+                if d.device.ims.is_some() {
+                    self.hold_secondary_voice_preference().await;
+                }
+            }
             _ => {}
         }
     }
 
-    /// VoLTE preferred only while IMS is registered; data-centric while IMS is
-    /// off or still registering, with PS voice preferred and service domain PS
-    /// only either way so the modem does not leave 5G SA/NSA for a
+    fn nudge_ims_wake(&self) {
+        if let Some(ref tx) = self.ims_wake_tx {
+            let _ = tx.try_send(());
+        }
+    }
+
+    fn arm_primary_ims_wake(&mut self, d: &Daemon<'_>) {
+        let until = Instant::now() + IMS_VOICE_WAKE_WINDOW;
+        self.ims_wake_until = Some(until);
+        let tx = self.events.clone();
+        self._ims_wake_task = Some(d.ex.spawn(async move {
+            Timer::at(until).await;
+            let _ = tx.try_send(Event::ImsWakeTimeout);
+        }));
+    }
+
+    fn arm_secondary_ims_wake(&mut self, d: &Daemon<'_>) {
+        let until = Instant::now() + IMS_VOICE_WAKE_WINDOW;
+        self.sec_ims_wake_until = Some(until);
+        let tx = self.events.clone();
+        self._sec_ims_wake_task = Some(d.ex.spawn(async move {
+            Timer::at(until).await;
+            let _ = tx.try_send(Event::SecImsWakeTimeout);
+        }));
+    }
+
+    /// VoLTE preferred while IMS is registered or an `ims` bearer / wake window
+    /// is active; data-centric otherwise, with PS voice preferred and service
+    /// domain PS only either way so the modem does not leave 5G SA/NSA for a
     /// circuit-switched voice domain (bixi, 2026-12-22) or fall back to LTE
     /// while IMS retries (bixi, 2026-12-23, 2026-12-25). The carrier profile
     /// loads once the SIM opens and sets its own preference; dmail follows
@@ -2261,7 +2378,12 @@ impl Life {
     /// against indication storms. See DESIGN.md, Boot, step 4, and VoLTE.
     async fn hold_voice_preference(&mut self) {
         let now = Instant::now();
-        let want = voice_preference_for_ims_at(self.ims, self.ims_wake_until, now);
+        let want = voice_preference_for_slot_at(
+            self.ims,
+            self.ims_has_bearer,
+            self.ims_wake_until,
+            now,
+        );
         if !should_send_voice_preference(self.voice_pref_sent, want, now) {
             return;
         }
@@ -2270,16 +2392,48 @@ impl Life {
             Ok(got) if got == want => {}
             Ok(got) => {
                 log(format!(
-                    "voice preference was {}; setting {}",
+                    "sim {} voice preference was {}; setting {}",
+                    self.primary_slot,
                     network::voice_preference_text(&got),
                     network::voice_preference_text(&want),
                 ));
                 match network::set_voice_preference(nas, &want).await {
                     Ok(()) => self.voice_pref_sent = Some((Instant::now(), want)),
-                    Err(e) => log(format!("voice preference: {e}")),
+                    Err(e) => log(format!("sim {} voice preference: {e}", self.primary_slot)),
                 }
             }
-            Err(e) => log(format!("voice preference: {e}")),
+            Err(e) => log(format!("sim {} voice preference: {e}", self.primary_slot)),
+        }
+    }
+
+    async fn hold_secondary_voice_preference(&mut self) {
+        let Some((nas, slot)) = self.secondary.as_ref().map(|s| (s.nas.clone(), s.slot)) else {
+            return;
+        };
+        let now = Instant::now();
+        let want = voice_preference_for_slot_at(
+            self.sec_ims,
+            self.sec_ims_has_bearer,
+            self.sec_ims_wake_until,
+            now,
+        );
+        if !should_send_voice_preference(self.sec_voice_pref_sent, want, now) {
+            return;
+        }
+        match network::voice_preference(&nas).await {
+            Ok(got) if got == want => {}
+            Ok(got) => {
+                log(format!(
+                    "sim {slot} voice preference was {}; setting {}",
+                    network::voice_preference_text(&got),
+                    network::voice_preference_text(&want),
+                ));
+                match network::set_voice_preference(&nas, &want).await {
+                    Ok(()) => self.sec_voice_pref_sent = Some((Instant::now(), want)),
+                    Err(e) => log(format!("sim {slot} voice preference: {e}")),
+                }
+            }
+            Err(e) => log(format!("sim {slot} voice preference: {e}")),
         }
     }
 
@@ -2291,32 +2445,71 @@ impl Life {
             return None;
         }
         let parent = d.device.data.ipa_netdev.clone();
-        let report = move |r| {
-            let _ = tx.try_send(Event::Ims(r));
+        let (wake_tx, wake_rx) = async_channel::bounded(1);
+        self.ims_wake_tx = Some(wake_tx);
+        let report = move |rep| {
+            let _ = tx.try_send(Event::Ims(rep));
         };
-        Some(d.ex.spawn(ims::run(config, parent, self.endpoint, report)))
+        Some(d.ex.spawn(ims::run(config, parent, self.endpoint, wake_rx, report)))
     }
 
-    async fn on_ims(&mut self, d: &Daemon<'_>, props: &mut ModemProps, r: Registration) {
-        if r == self.ims {
-            return;
+    async fn on_ims_report(&mut self, d: &Daemon<'_>, props: &mut ModemProps, rep: ImsReport) {
+        match rep {
+            ImsReport::Primary(r) => {
+                if r == self.ims {
+                    return;
+                }
+                self.ims = r;
+                if r == Registration::Registering {
+                    self.arm_primary_ims_wake(d);
+                } else {
+                    self.ims_wake_until = None;
+                    self._ims_wake_task = None;
+                }
+                self.sync_modem_props(d, props);
+                self.hold_voice_preference().await;
+            }
+            ImsReport::Secondary(r) => {
+                if r == self.sec_ims {
+                    return;
+                }
+                self.sec_ims = r;
+                if r == Registration::Registering {
+                    self.arm_secondary_ims_wake(d);
+                } else {
+                    self.sec_ims_wake_until = None;
+                    self._sec_ims_wake_task = None;
+                }
+                self.sync_modem_props(d, props);
+                self.hold_secondary_voice_preference().await;
+            }
+            ImsReport::Bearer {
+                subscription,
+                active,
+            } => {
+                if subscription == data::SUBSCRIPTION_SECONDARY {
+                    if self.sec_ims_has_bearer == active {
+                        return;
+                    }
+                    self.sec_ims_has_bearer = active;
+                    if !active && self.sec_ims == Registration::Registering {
+                        self.arm_secondary_ims_wake(d);
+                    }
+                    self.sync_modem_props(d, props);
+                    self.hold_secondary_voice_preference().await;
+                } else {
+                    if self.ims_has_bearer == active {
+                        return;
+                    }
+                    self.ims_has_bearer = active;
+                    if !active && self.ims == Registration::Registering {
+                        self.arm_primary_ims_wake(d);
+                    }
+                    self.sync_modem_props(d, props);
+                    self.hold_voice_preference().await;
+                }
+            }
         }
-        self.ims = r;
-        if r == Registration::Registering {
-            let until = Instant::now() + IMS_VOICE_WAKE_WINDOW;
-            self.ims_wake_until = Some(until);
-            let tx = self.events.clone();
-            self._ims_wake_task = Some(d.ex.spawn(async move {
-                Timer::at(until).await;
-                let _ = tx.try_send(Event::ImsWakeTimeout);
-            }));
-        } else {
-            self.ims_wake_until = None;
-            self._ims_wake_task = None;
-        }
-        props.ims = r.as_str().into();
-        d.publish_modem(props);
-        self.hold_voice_preference().await;
     }
 
     async fn on_voice(&mut self, d: &Daemon<'_>, msg: Message) {
@@ -2375,6 +2568,7 @@ impl Life {
             );
         }
         self.secondary = None;
+        self.sec_voice_pref_sent = None;
     }
 
     async fn clear_all_calls(&mut self, d: &Daemon<'_>) {
@@ -3145,8 +3339,13 @@ impl Life {
                 sec.net.roaming = false;
             }
             self.ims = Registration::Off;
+            self.ims_has_bearer = false;
             self.ims_wake_until = None;
             self._ims_wake_task = None;
+            self.sec_ims = Registration::Off;
+            self.sec_ims_has_bearer = false;
+            self.sec_ims_wake_until = None;
+            self._sec_ims_wake_task = None;
             self.sync_modem_props(d, props);
         } else {
             log("turning cellular radio on");
@@ -3156,7 +3355,18 @@ impl Life {
             props.radio_powered = true;
             self.refused = false;
             self.retry = FIRST_RETRY;
-            d.publish_modem(props);
+            if d.device.ims.is_some() {
+                self.ims = Registration::Registering;
+                self.arm_primary_ims_wake(d);
+                self.hold_voice_preference().await;
+                if self.secondary.is_some() {
+                    self.sec_ims = Registration::Registering;
+                    self.arm_secondary_ims_wake(d);
+                    self.hold_secondary_voice_preference().await;
+                }
+                self.nudge_ims_wake();
+            }
+            self.sync_modem_props(d, props);
         }
         Ok(())
     }
@@ -3861,6 +4071,21 @@ mod tests {
         );
         assert_eq!(waking.usage, Some(network::VOICE_CENTRIC));
         assert_eq!(expired.usage, Some(network::DATA_CENTRIC));
+        let bearer_held = voice_preference_for_slot_at(
+            Registration::Registering,
+            true,
+            Some(now + IMS_VOICE_WAKE_WINDOW),
+            now + IMS_VOICE_WAKE_WINDOW + Duration::from_secs(300),
+        );
+        assert_eq!(bearer_held.usage, Some(network::VOICE_CENTRIC));
+        assert_eq!(
+            effective_slot_ims(Registration::Registering, true),
+            Registration::Registered
+        );
+        assert_eq!(
+            effective_slot_ims(Registration::Registering, false),
+            Registration::Registering
+        );
         for p in [off, registering, registered] {
             assert_eq!(p.voice, Some(network::VOICE_PS_PREFERRED));
             assert_eq!(p.service_domain, Some(network::SERVICE_DOMAIN_PS_ONLY));

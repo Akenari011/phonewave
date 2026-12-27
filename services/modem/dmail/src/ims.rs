@@ -24,13 +24,11 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// After a failed run.
 const RESTART: Duration = Duration::from_secs(60);
-/// How long an attempt to register gets. From a fresh start the modem asks
-/// for the bearer at once; after a refused bearer or a dmail restart it waited
-/// 2, 3, then 5 minutes, longer each time (nx809j, 2026-11-02).
-const ATTEMPT: Duration = Duration::from_secs(600);
+/// How long an attempt to register gets before pausing and reopening.
+const ATTEMPT: Duration = Duration::from_secs(180);
 /// Between attempts, doubling up to the last.
-const FIRST_PAUSE: Duration = Duration::from_secs(600);
-const LAST_PAUSE: Duration = Duration::from_secs(3600);
+const FIRST_PAUSE: Duration = Duration::from_secs(30);
+const LAST_PAUSE: Duration = Duration::from_secs(180);
 /// Backoff before rebuilding an IMS session after registration is lost and
 /// no IMS bearer remains.
 const RECONNECT_BACKOFF: [Duration; 3] = [
@@ -38,6 +36,9 @@ const RECONNECT_BACKOFF: [Duration; 3] = [
     Duration::from_secs(60),
     Duration::from_secs(180),
 ];
+/// Minimum session age before an external network-reattach wake forces an
+/// immediate IMS session rebuild while idle.
+const WAKE_REBUILD_MIN_AGE: Duration = Duration::from_secs(5);
 /// Brief pause after tearing down an IMS session before calling `Ims::open()`.
 const REBUILD_SETTLE: Duration = Duration::from_secs(2);
 /// Reject causes that stop packet service: 3GPP TS 24.301, 7, 8 and 14.
@@ -47,7 +48,7 @@ const LINK: &str = "rmnet_ims0";
 const LINK_LOCAL_MUX: u8 = 4;
 const LINK_LOCAL_APN: &str = "linklocal";
 const BEARER_MUX: u8 = 3;
-/// Candidate mux IDs for concurrent IMS bearers; avoids rmnet_data0 (1) and linklocal (4).
+/// Candidate mux IDs for concurrent IMS bearers; avoids rmnet_data0 (1), rmnet_data1 (2) and linklocal (4).
 const BEARER_MUX_POOL: &[u8] = &[BEARER_MUX, 5, 6, 7, 8, 9, 10, 11, 12];
 const BEARER_APN: &str = "ims";
 const NO_PROFILE: u8 = 0xff;
@@ -58,6 +59,8 @@ const VERBOSE_INVALID_PROFILE_ID: u16 = 235;
 const VERBOSE_CALL_ALREADY_PRESENT: u16 = 236;
 
 const SUBSCRIPTION_NONE: u32 = 0xff;
+const IMSA_SUBSCRIPTION_PRIMARY: u32 = 0;
+const IMSA_SUBSCRIPTION_SECONDARY: u32 = 1;
 const IPV4: u8 = 4;
 const IPV6: u8 = 6;
 const CALL_EMBEDDED: u8 = 1;
@@ -113,6 +116,13 @@ pub enum Registration {
     Off,
     Registering,
     Registered,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Report {
+    Primary(Registration),
+    Secondary(Registration),
+    Bearer { subscription: u32, active: bool },
 }
 
 impl Registration {
@@ -314,37 +324,67 @@ fn tlv_shapes(msg: &Message) -> String {
 }
 
 /// Runs VoLTE for one life of the modem, from the start again a minute after
-/// a failed run. `report` hears every registration change. `parent` is the
-/// data port's netdev, already open and framed.
+/// a failed run. `report` hears every registration and bearer change.
+/// `parent` is the data port's netdev, already open and framed.
 pub async fn run(
     config: ImsConfig,
     parent: String,
     endpoint: Endpoint,
-    report: impl Fn(Registration),
+    wake: async_channel::Receiver<()>,
+    report: impl Fn(Report),
 ) {
     let mut attempt_pause = FIRST_PAUSE;
     let mut reconnect_step = 0usize;
     loop {
-        report(Registration::Registering);
+        while wake.try_recv().is_ok() {}
+        report(Report::Bearer {
+            subscription: data::SUBSCRIPTION_PRIMARY,
+            active: false,
+        });
+        report(Report::Bearer {
+            subscription: data::SUBSCRIPTION_SECONDARY,
+            active: false,
+        });
+        report(Report::Primary(Registration::Registering));
+        report(Report::Secondary(Registration::Registering));
         let result = match Ims::open(&config, &parent, endpoint).await {
             Ok(mut ims) => {
-                ims.serve(&report, &mut attempt_pause, &mut reconnect_step)
+                ims.serve(&wake, &report, &mut attempt_pause, &mut reconnect_step)
                     .await
             }
             Err(e) => Err(e),
         };
-        let wait = match result {
+        report(Report::Bearer {
+            subscription: data::SUBSCRIPTION_PRIMARY,
+            active: false,
+        });
+        report(Report::Bearer {
+            subscription: data::SUBSCRIPTION_SECONDARY,
+            active: false,
+        });
+        report(Report::Primary(Registration::Off));
+        report(Report::Secondary(Registration::Off));
+        match result {
             Ok(ServeOutcome::Reconnect(reason)) => {
                 log(format!("{reason}; reopening IMS session"));
-                REBUILD_SETTLE
+                Timer::after(REBUILD_SETTLE).await;
             }
             Err(e) => {
                 log(format!("{e}; again in a minute"));
-                RESTART
+                future::or(
+                    async {
+                        Timer::after(RESTART).await;
+                    },
+                    async {
+                        match wake.recv().await {
+                            Ok(()) => {}
+                            Err(_) => future::pending().await,
+                        }
+                    },
+                )
+                .await;
             }
-        };
-        report(Registration::Off);
-        Timer::after(wait).await;
+        }
     }
 }
 
@@ -817,13 +857,13 @@ fn parse_profile_settings(msg: &Message) -> WdsProfileSettings {
 }
 
 /// Read-only WDS discovery of the first 3GPP profile whose APN equals `ims`
-/// (case-insensitive).
-async fn discover_ims_profile(wds: &Client) -> Option<u8> {
+/// (case-insensitive) on the bound subscription's WDS client.
+async fn discover_ims_profile(wds: &Client, subscription: u32) -> Option<u8> {
     let list_reply = match wds.call(profile_list_request(PROFILE_TYPE_3GPP), TIMEOUT).await {
         Ok(reply) => reply,
         Err(e) => {
             log(format!(
-                "WDS 3GPP profile list query failed: {e}; falling back to APN"
+                "WDS[sub={subscription}] 3GPP profile list query failed: {e}; falling back to APN"
             ));
             return None;
         }
@@ -855,9 +895,12 @@ async fn discover_ims_profile(wds: &Client) -> Option<u8> {
         }
     }
     if summary.is_empty() {
-        log("WDS 3GPP profiles: none");
+        log(format!("WDS[sub={subscription}] 3GPP profiles: none"));
     } else {
-        log(format!("WDS 3GPP profiles: {}", summary.join(" ")));
+        log(format!(
+            "WDS[sub={subscription}] 3GPP profiles: {}",
+            summary.join(" ")
+        ));
     }
     matched
 }
@@ -1084,10 +1127,15 @@ impl Attempt {
     /// Ends the attempt, if one runs: calls go over 2G/3G until the next.
     fn give_up(&mut self, now: Instant, why: &str) -> Option<Registration> {
         self.give_up_at.take()?;
-        log(format!(
-            "{why}; calls over 2G/3G, trying again in {} min",
-            self.pause.as_secs() / 60
-        ));
+        let secs = self.pause.as_secs();
+        if secs < 60 {
+            log(format!("{why}; calls over 2G/3G, trying again in {secs} s"));
+        } else {
+            log(format!(
+                "{why}; calls over 2G/3G, trying again in {} min",
+                secs / 60
+            ));
+        }
         self.retry_at = Some(now + self.pause);
         self.pause = (self.pause * 2).min(LAST_PAUSE);
         Some(Registration::Off)
@@ -1108,11 +1156,43 @@ impl Attempt {
     }
 }
 
+async fn open_imsa_client(sub_index: u32, label: &'static str) -> Result<Client, String> {
+    let qmi = |what: &'static str| move |e: Error| format!("{what}: {e}");
+    let imsa = client(service::IMSA, label).await?;
+    imsa.call(
+        Message::request(IMSA_BIND).with(0x10, sub_index.to_le_bytes()),
+        TIMEOUT,
+    )
+    .await
+    .map_err(qmi("IMSA bind"))?;
+    if let Err(e) = imsa
+        .call(
+            Message::request(IMSA_REGISTER_INDICATIONS)
+                .with(0x10, [1])
+                .with(0x11, [1]),
+            TIMEOUT,
+        )
+        .await
+    {
+        log(format!(
+            "{label} indications (reg+svc) failed: {e}; retrying reg only"
+        ));
+        imsa.call(
+            Message::request(IMSA_REGISTER_INDICATIONS).with(0x10, [1]),
+            TIMEOUT,
+        )
+        .await
+        .map_err(qmi("IMSA indications"))?;
+    }
+    Ok(imsa)
+}
+
 /// One run: everything step 1 to 3 set up, and the bearer while it runs.
 struct Ims<'a> {
     config: &'a ImsConfig,
     endpoint: Endpoint,
     imsa: Client,
+    imsa_sec: Option<Client>,
     nas: Client,
     _qos: Client,
     _link_local: Client,
@@ -1126,6 +1206,7 @@ struct Ims<'a> {
     hello_fallback_at: Option<Instant>,
     properties_sent: bool,
     bearers: Vec<Bearer>,
+    reported_bearers: [bool; 2],
     txn: u16,
 }
 
@@ -1133,8 +1214,10 @@ enum Turn {
     Dcm(usize, Addr),
     Udp(usize),
     Imsa(Message),
+    Imsa2(Result<Message, String>),
     Nas(Message),
     Bearer(Vec<u8>, Message),
+    Wake,
     Time,
 }
 
@@ -1143,30 +1226,14 @@ impl<'a> Ims<'a> {
         let qmi = |what: &'static str| move |e: Error| format!("{what}: {e}");
         let net = |e: io::Error| format!("{LINK}: {e}");
 
-        let imsa = client(service::IMSA, "IMSA").await?;
-        imsa.call(
-            Message::request(IMSA_BIND).with(0x10, 0u32.to_le_bytes()),
-            TIMEOUT,
-        )
-        .await
-        .map_err(qmi("IMSA bind"))?;
-        if let Err(e) = imsa
-            .call(
-                Message::request(IMSA_REGISTER_INDICATIONS)
-                    .with(0x10, [1])
-                    .with(0x11, [1]),
-                TIMEOUT,
-            )
-            .await
-        {
-            log(format!("IMSA indications (reg+svc) failed: {e}; retrying reg only"));
-            imsa.call(
-                Message::request(IMSA_REGISTER_INDICATIONS).with(0x10, [1]),
-                TIMEOUT,
-            )
-            .await
-            .map_err(qmi("IMSA indications"))?;
-        }
+        let imsa = open_imsa_client(IMSA_SUBSCRIPTION_PRIMARY, "IMSA").await?;
+        let imsa_sec = match open_imsa_client(IMSA_SUBSCRIPTION_SECONDARY, "IMSA2").await {
+            Ok(c) => Some(c),
+            Err(e) => {
+                log(format!("secondary IMSA unavailable (bearer-tracked fallback): {e}"));
+                None
+            }
+        };
         let nas = client(service::NAS, "NAS").await?;
         network::report_rejects(&nas)
             .await
@@ -1218,6 +1285,7 @@ impl<'a> Ims<'a> {
             config,
             endpoint,
             imsa,
+            imsa_sec,
             nas,
             _qos: qos,
             _link_local: link_local,
@@ -1230,8 +1298,25 @@ impl<'a> Ims<'a> {
             hello_fallback_at: None,
             properties_sent: false,
             bearers: Vec::new(),
+            reported_bearers: [false, false],
             txn: 0,
         })
+    }
+
+    fn sync_bearer_reports(&mut self, report: &impl Fn(Report)) {
+        for (idx, sub) in [
+            (0usize, data::SUBSCRIPTION_PRIMARY),
+            (1usize, data::SUBSCRIPTION_SECONDARY),
+        ] {
+            let active = self.bearers.iter().any(|b| b.subscription == sub);
+            if self.reported_bearers[idx] != active {
+                self.reported_bearers[idx] = active;
+                report(Report::Bearer {
+                    subscription: sub,
+                    active,
+                });
+            }
+        }
     }
 
     async fn stop_all_bearers(&mut self) {
@@ -1292,24 +1377,30 @@ impl<'a> Ims<'a> {
     /// Answers the modem and follows registration until something fails.
     async fn serve(
         &mut self,
-        report: &impl Fn(Registration),
+        wake: &async_channel::Receiver<()>,
+        report: &impl Fn(Report),
         attempt_pause: &mut Duration,
         reconnect_step: &mut usize,
     ) -> Result<ServeOutcome, String> {
-        let result = self.serve_loop(report, attempt_pause, reconnect_step).await;
+        let result = self
+            .serve_loop(wake, report, attempt_pause, reconnect_step)
+            .await;
         self.stop_all_bearers().await;
         result
     }
 
     async fn serve_loop(
         &mut self,
-        report: &impl Fn(Registration),
+        ext_wake_rx: &async_channel::Receiver<()>,
+        report: &impl Fn(Report),
         attempt_pause: &mut Duration,
         reconnect_step: &mut usize,
     ) -> Result<ServeOutcome, String> {
+        let opened_at = Instant::now();
         let mut dcm_buf = vec![0u8; 65536];
         let mut udp_buf = vec![0u8; 4096];
         let mut attempt = Attempt::start_with_pause(*attempt_pause);
+        let mut sec_attempt = Attempt::start_with_pause(*attempt_pause);
         let mut reconnect = ReconnectWatch::new(*reconnect_step);
         if *reconnect_step > 0 {
             reconnect.mark_active();
@@ -1321,15 +1412,32 @@ impl<'a> Ims<'a> {
         {
             Ok(reply) => {
                 let info = parse_registration_status(&reply);
-                log(format!("IMSA initial: {}", info.summary()));
+                log(format!("IMSA[sim1] initial: {}", info.summary()));
                 if let Some(up) = info.is_registered() {
                     if let Some(r) = attempt.registered(up) {
-                        report(r);
+                        report(Report::Primary(r));
                     }
                     reconnect.on_registered(up, self.bearers.is_empty(), Instant::now());
                 }
             }
-            Err(e) => log(format!("IMSA initial status query failed: {e}")),
+            Err(e) => log(format!("IMSA[sim1] initial status query failed: {e}")),
+        }
+        if let Some(ref imsa2) = self.imsa_sec {
+            match imsa2
+                .call(Message::request(IMSA_GET_REGISTRATION_STATUS), TIMEOUT)
+                .await
+            {
+                Ok(reply) => {
+                    let info = parse_registration_status(&reply);
+                    log(format!("IMSA[sim2] initial: {}", info.summary()));
+                    if let Some(up) = info.is_registered()
+                        && let Some(r) = sec_attempt.registered(up)
+                    {
+                        report(Report::Secondary(r));
+                    }
+                }
+                Err(e) => log(format!("IMSA[sim2] initial status query failed: {e}")),
+            }
         }
         let result = 'serve: loop {
             let turn = {
@@ -1354,12 +1462,26 @@ impl<'a> Ims<'a> {
                         .map(Turn::Imsa)
                         .map_err(|e| format!("IMSA: {e}"))
                 };
+                let imsa2 = async {
+                    match &self.imsa_sec {
+                        Some(c) => Ok(Turn::Imsa2(
+                            c.indication().await.map_err(|e| format!("IMSA2: {e}")),
+                        )),
+                        None => future::pending().await,
+                    }
+                };
                 let nas = async {
                     self.nas
                         .indication()
                         .await
                         .map(Turn::Nas)
                         .map_err(|e| format!("NAS: {e}"))
+                };
+                let ext_wake = async {
+                    match ext_wake_rx.recv().await {
+                        Ok(()) => Ok(Turn::Wake),
+                        Err(_) => future::pending().await,
+                    }
                 };
                 let wake = next_wake(
                     next_wake(attempt.wake(), self.hello_fallback_at),
@@ -1396,8 +1518,11 @@ impl<'a> Ims<'a> {
                     Poll::Pending
                 });
                 let outcome = future::or(
-                    future::or(future::or(dcm, udp), future::or(imsa, nas)),
-                    future::or(bearer, time),
+                    future::or(
+                        future::or(dcm, udp),
+                        future::or(future::or(imsa, imsa2), nas),
+                    ),
+                    future::or(future::or(bearer, ext_wake), time),
                 )
                 .await;
                 match outcome {
@@ -1417,6 +1542,7 @@ impl<'a> Ims<'a> {
                         if let Err(e) = self.on_request(msg, from).await {
                             break Err(e);
                         }
+                        self.sync_bearer_reports(report);
                         reconnect.on_bearers_changed(
                             attempt.registered,
                             self.bearers.is_empty(),
@@ -1445,10 +1571,10 @@ impl<'a> Ims<'a> {
                 Turn::Imsa(msg) => match msg.id {
                     IMSA_REGISTRATION_CHANGED => {
                         let info = parse_registration_changed(&msg);
-                        log(format!("IMSA reg ind: {}", info.summary()));
+                        log(format!("IMSA[sim1] reg ind: {}", info.summary()));
                         if let Some(up) = info.is_registered() {
                             if let Some(r) = attempt.registered(up) {
-                                report(r);
+                                report(Report::Primary(r));
                             }
                             reconnect.on_registered(up, self.bearers.is_empty(), Instant::now());
                         }
@@ -1457,12 +1583,12 @@ impl<'a> Ims<'a> {
                         let svc = parse_services_changed(&msg);
                         if svc.voice.is_none() && svc.sms.is_none() {
                             log(format!(
-                                "IMSA svc ind: empty (tlvs={})",
+                                "IMSA[sim1] svc ind: empty (tlvs={})",
                                 tlv_shapes(&msg)
                             ));
                         } else {
                             log(format!(
-                                "IMSA svc ind: voice={}({}) sms={}({})",
+                                "IMSA[sim1] svc ind: voice={}({}) sms={}({})",
                                 service_status_name(svc.voice),
                                 service_tech_name(svc.voice_tech),
                                 service_status_name(svc.sms),
@@ -1471,9 +1597,44 @@ impl<'a> Ims<'a> {
                         }
                     }
                     other => {
-                        log(format!("IMSA ind {other:#06x}"));
+                        log(format!("IMSA[sim1] ind {other:#06x}"));
                     }
                 },
+                Turn::Imsa2(Ok(msg)) => match msg.id {
+                    IMSA_REGISTRATION_CHANGED => {
+                        let info = parse_registration_changed(&msg);
+                        log(format!("IMSA[sim2] reg ind: {}", info.summary()));
+                        if let Some(up) = info.is_registered()
+                            && let Some(r) = sec_attempt.registered(up)
+                        {
+                            report(Report::Secondary(r));
+                        }
+                    }
+                    IMSA_SERVICES_CHANGED => {
+                        let svc = parse_services_changed(&msg);
+                        if svc.voice.is_none() && svc.sms.is_none() {
+                            log(format!(
+                                "IMSA[sim2] svc ind: empty (tlvs={})",
+                                tlv_shapes(&msg)
+                            ));
+                        } else {
+                            log(format!(
+                                "IMSA[sim2] svc ind: voice={}({}) sms={}({})",
+                                service_status_name(svc.voice),
+                                service_tech_name(svc.voice_tech),
+                                service_status_name(svc.sms),
+                                service_tech_name(svc.sms_tech),
+                            ));
+                        }
+                    }
+                    other => {
+                        log(format!("IMSA[sim2] ind {other:#06x}"));
+                    }
+                },
+                Turn::Imsa2(Err(e)) => {
+                    log(format!("dropping secondary IMSA watch: {e}"));
+                    self.imsa_sec = None;
+                }
                 Turn::Nas(msg) => {
                     if msg.id == network::NETWORK_REJECT
                         && let Some(r) = network::parse_reject(&msg)
@@ -1483,7 +1644,17 @@ impl<'a> Ims<'a> {
                             attempt.give_up(Instant::now(), "the network refused packet service")
                     {
                         reconnect.disarm();
-                        report(r);
+                        report(Report::Primary(r));
+                    }
+                }
+                Turn::Wake => {
+                    let idle_paused = attempt.retry_at.is_some();
+                    let idle_stale = !attempt.registered
+                        && self.bearers.is_empty()
+                        && opened_at.elapsed() >= WAKE_REBUILD_MIN_AGE;
+                    if idle_paused || idle_stale {
+                        attempt.pause = FIRST_PAUSE;
+                        break Ok(ServeOutcome::Reconnect("network reattached".to_owned()));
                     }
                 }
                 Turn::Time => {
@@ -1509,7 +1680,7 @@ impl<'a> Ims<'a> {
                                 if r == Registration::Off {
                                     reconnect.disarm();
                                 }
-                                report(r);
+                                report(Report::Primary(r));
                             }
                             TimerAction::Reconnect => {
                                 break Ok(ServeOutcome::Reconnect("trying again".to_owned()));
@@ -1538,9 +1709,10 @@ impl<'a> Ims<'a> {
                         };
                         let b = self.bearers.remove(idx);
                         log(format!(
-                            "the IMS bearer went down (req_id={} mux={} handle={:#x})",
+                            "the IMS bearer went down (req_id={} mux={} sub={} handle={:#x})",
                             format_hex_compact(&b.token),
                             b.mux,
+                            b.subscription,
                             b.handle
                         ));
                         for leased in all_leases(&b.token, &b.aliases) {
@@ -1548,6 +1720,7 @@ impl<'a> Ims<'a> {
                                 break 'serve Err(e);
                             }
                         }
+                        self.sync_bearer_reports(report);
                         reconnect.on_bearers_changed(
                             attempt.registered,
                             self.bearers.is_empty(),
@@ -1722,7 +1895,7 @@ impl<'a> Ims<'a> {
             )
             .await?;
             if !profile_queried {
-                discovered_profile = discover_ims_profile(&wds).await;
+                discovered_profile = discover_ims_profile(&wds, subscription).await;
                 profile_queried = true;
             }
             let (mut mode, start_msg) = initial_start_msg(discovered_profile, family);
