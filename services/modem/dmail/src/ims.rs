@@ -510,12 +510,29 @@ impl ReconnectWatch {
     }
 }
 
+/// Distinct 1-byte `pdp_id` per physical IMS bearer mux (`mux=3 -> 0x15`,
+/// `mux=5 -> 0x17`, ...), keeping primary SIM (`mux=3`) identical to single-SIM
+/// `DCM_BEARER` while preventing dual-SIM `pdp_id` collisions in `IMSDCM`.
+fn dcm_pdp_id_for_mux(mux: u8) -> u8 {
+    DCM_BEARER.wrapping_add(mux.saturating_sub(BEARER_MUX))
+}
+
 /// The modem's end of the link-local session, from Link Address.
 #[derive(Debug, PartialEq, Eq)]
 struct ModemEnd {
     address: Ipv6Addr,
     port: u16,
     id: u32,
+}
+
+/// Per-slot UDP probe endpoint announced by `DCM_LINK_ADDRESS` (`0x23`) when
+/// `TLV 0x12` (handshake id) is absent: `TLV 0x10` = 0-based slot, `TLV 0x11` = role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProbePort {
+    address: Ipv6Addr,
+    port: u16,
+    slot: u32,
+    role: u32,
 }
 
 /// Link Address: TLV 0x01 holds the port, then at 6 the address's length and
@@ -534,6 +551,29 @@ fn parse_link_address(msg: &Message) -> Option<ModemEnd> {
         address: text.trim_end_matches('\0').parse().ok()?,
         port,
         id,
+    })
+}
+
+/// Parses per-slot `DCM_LINK_ADDRESS` probe announcements (no `TLV 0x12`).
+fn parse_probe_link_address(msg: &Message) -> Option<ProbePort> {
+    if msg.tlv(0x12).is_some() {
+        return None;
+    }
+    let link = msg.tlv(0x01)?;
+    let port = u16::from_le_bytes([*link.first()?, *link.get(1)?]);
+    if port == 0 {
+        return None;
+    }
+    let len = usize::from(*link.get(6)?);
+    let text = std::str::from_utf8(link.get(7..7 + len)?).ok()?;
+    let address: Ipv6Addr = text.trim_end_matches('\0').parse().ok()?;
+    let slot = u32_tlv(msg, 0x10).unwrap_or(0);
+    let role = u32_tlv(msg, 0x11).unwrap_or(0);
+    Some(ProbePort {
+        address,
+        port,
+        slot,
+        role,
     })
 }
 
@@ -583,11 +623,18 @@ fn answer(request: &Message, result: [u8; 4]) -> Message {
 
 /// The bearer's state for the modem: up with `address`, or down. The address
 /// goes as text after its family, 0 for IPv4 and 1 for IPv6, as Android
-/// numbers them.
-fn bearer_indication(txn: u16, token: &[u8], address: Option<IpAddr>) -> Message {
+/// numbers them. Carries the bearer's `pdp_id` (`TLV 0x01`) and 1-based
+/// `subscription` (`TLV 0x12`) so secondary SIM IMS instances match the event.
+fn bearer_indication(
+    txn: u16,
+    pdp_id: u8,
+    subscription: u32,
+    token: &[u8],
+    address: Option<IpAddr>,
+) -> Message {
     let mut ind = Message::request(DCM_ACTIVATE)
         .with(0x02, if address.is_some() { DCM_OK } else { DCM_DOWN })
-        .with(0x01, [DCM_BEARER])
+        .with(0x01, [pdp_id])
         .with(0x10, token);
     if let Some(address) = address {
         let text = address.to_string();
@@ -597,7 +644,7 @@ fn bearer_indication(txn: u16, token: &[u8], address: Option<IpAddr>) -> Message
         value.extend_from_slice(text.as_bytes());
         ind = ind.with(0x11, value);
     }
-    ind = ind.with(0x12, 1u32.to_le_bytes());
+    ind = ind.with(0x12, subscription.to_le_bytes());
     ind.kind = Kind::Indication;
     ind.txn = txn;
     ind
@@ -710,8 +757,9 @@ fn format_dns6_tlvs(msg: &Message) -> String {
 
 fn bearer_settings_summary(msg: &Message) -> String {
     format!(
-        "pcscf4(0x22)={} pcscf6/mtu(0x29)={} dns4(0x15/0x16)={} dns6(0x27/0x28)={} tlvs={}",
+        "pcscf4(0x22)={} pcscf4_list(0x23)={} pcscf6/mtu(0x29)={} dns4(0x15/0x16)={} dns6(0x27/0x28)={} tlvs={}",
         format_ipv4_list_tlv(msg, 0x22),
+        format_ipv4_list_tlv(msg, 0x23),
         format_0x29_tlv(msg),
         format_dns4_tlvs(msg),
         format_dns6_tlvs(msg),
@@ -1269,6 +1317,7 @@ struct Ims<'a> {
     /// Where the connection manager's indications go.
     modem: Option<Addr>,
     handshake: Option<ModemEnd>,
+    probe_ports: Vec<ProbePort>,
     hello_fallback_at: Option<Instant>,
     properties_sent: bool,
     bearers: Vec<Bearer>,
@@ -1362,6 +1411,7 @@ impl<'a> Ims<'a> {
             dcm,
             modem: None,
             handshake: None,
+            probe_ports: Vec::new(),
             hello_fallback_at: None,
             properties_sent: false,
             bearers: Vec::new(),
@@ -1403,15 +1453,14 @@ impl<'a> Ims<'a> {
 
     /// Drops `token`'s lease on whichever physical bearer holds it. Stops and
     /// removes that physical bearer only when its last lease goes away.
-    /// Returns true when `token` held a lease.
-    async fn drop_lease(&mut self, token: &[u8]) -> bool {
-        let Some(idx) = self
+    /// Returns the bearer's `(pdp_id, subscription)` when `token` held a lease.
+    async fn drop_lease(&mut self, token: &[u8]) -> Option<(u8, u32)> {
+        let idx = self
             .bearers
             .iter()
-            .position(|b| b.token == token || b.aliases.iter().any(|t| t == token))
-        else {
-            return false;
-        };
+            .position(|b| b.token == token || b.aliases.iter().any(|t| t == token))?;
+        let pdp_id = dcm_pdp_id_for_mux(self.bearers[idx].mux);
+        let subscription = self.bearers[idx].subscription;
         let remaining = {
             let b = &mut self.bearers[idx];
             release_lease(&mut b.token, &mut b.aliases, token)
@@ -1419,9 +1468,10 @@ impl<'a> Ims<'a> {
         if remaining == Some(0) {
             if let Some(b) = remove_by_token(&mut self.bearers, token, |b| b.token.as_slice()) {
                 log(format!(
-                    "IMS bearer last lease released (req_id={} mux={} handle={:#x}); stopping",
+                    "IMS bearer last lease released (req_id={} mux={} sub={} handle={:#x}); stopping",
                     format_hex_compact(token),
                     b.mux,
+                    b.subscription,
                     b.handle
                 ));
                 if let Err(e) = data::stop(&b.wds, b.handle).await {
@@ -1431,14 +1481,15 @@ impl<'a> Ims<'a> {
         } else {
             let b = &self.bearers[idx];
             log(format!(
-                "IMS bearer lease released (req_id={} mux={} handle={:#x} remaining={})",
+                "IMS bearer lease released (req_id={} mux={} sub={} handle={:#x} remaining={})",
                 format_hex_compact(token),
                 b.mux,
+                b.subscription,
                 b.handle,
                 remaining.unwrap_or(1)
             ));
         }
-        true
+        Some((pdp_id, subscription))
     }
 
     /// Answers the modem and follows registration until something fails.
@@ -1761,15 +1812,16 @@ impl<'a> Ims<'a> {
                             continue;
                         };
                         let b = self.bearers.remove(idx);
+                        let pdp_id = dcm_pdp_id_for_mux(b.mux);
                         log(format!(
-                            "the IMS bearer went down (req_id={} mux={} sub={} handle={:#x})",
+                            "the IMS bearer went down (req_id={} mux={} sub={} pdp_id={pdp_id:#04x} handle={:#x})",
                             format_hex_compact(&b.token),
                             b.mux,
                             b.subscription,
                             b.handle
                         ));
                         for leased in all_leases(&b.token, &b.aliases) {
-                            if let Err(e) = self.indicate(&leased, None).await {
+                            if let Err(e) = self.indicate(pdp_id, b.subscription, &leased, None).await {
                                 break 'serve Err(e);
                             }
                         }
@@ -1795,13 +1847,22 @@ impl<'a> Ims<'a> {
             .map_err(|e| format!("connection manager: {e}"))
     }
 
-    async fn indicate(&mut self, token: &[u8], address: Option<IpAddr>) -> Result<(), String> {
+    async fn indicate(
+        &mut self,
+        pdp_id: u8,
+        subscription: u32,
+        token: &[u8],
+        address: Option<IpAddr>,
+    ) -> Result<(), String> {
         let Some(to) = self.modem else {
             return Ok(());
         };
         self.txn = self.txn.wrapping_add(1);
-        self.reply(bearer_indication(self.txn, token, address), to)
-            .await
+        self.reply(
+            bearer_indication(self.txn, pdp_id, subscription, token, address),
+            to,
+        )
+        .await
     }
 
     async fn on_request(&mut self, msg: Message, from: Addr) -> Result<(), String> {
@@ -1826,19 +1887,21 @@ impl<'a> Ims<'a> {
                     u32_tlv(&msg, 0x13)
                 ));
                 match started {
-                    Ok((handle, mux, address, mode, reused)) => {
+                    Ok((handle, mux, subscription, address, mode, reused)) => {
+                        let pdp_id = dcm_pdp_id_for_mux(mux);
                         let family = if address.is_ipv6() { "IPv6" } else { "IPv4" };
                         let what = if reused { "reused" } else { "up" };
                         log(format!(
-                            "IMS bearer {what} (apn={apn:?} family={family} mode={mode} req_id={tok_hex} mux={mux} handle={handle:#x} active={})",
+                            "IMS bearer {what} (apn={apn:?} sub={subscription} pdp_id={pdp_id:#04x} family={family} mode={mode} req_id={tok_hex} mux={mux} handle={handle:#x} active={})",
                             self.bearers.len()
                         ));
                         let reply = answer(&msg, DCM_OK)
-                            .with(0x10, [DCM_BEARER])
+                            .with(0x10, [pdp_id])
                             .with(0x11, token.clone())
-                            .with(0x12, 1u32.to_le_bytes());
+                            .with(0x12, subscription.to_le_bytes());
                         self.reply(reply, from).await?;
-                        self.indicate(&token, Some(address)).await
+                        self.indicate(pdp_id, subscription, &token, Some(address))
+                            .await
                     }
                     Err(e) => {
                         log(format!(
@@ -1850,14 +1913,27 @@ impl<'a> Ims<'a> {
             }
             DCM_DEACTIVATE => {
                 let token = msg.tlv(0x10).unwrap_or(&[0; 4]).to_vec();
-                let reply = answer(&msg, DCM_OK)
-                    .with(0x10, msg.tlv(0x01).unwrap_or(&[DCM_BEARER]).to_vec())
+                let bearer_meta = self
+                    .bearers
+                    .iter()
+                    .find(|b| b.token == token || b.aliases.iter().any(|t| t == &token))
+                    .map(|b| (dcm_pdp_id_for_mux(b.mux), b.subscription));
+                let reply_pdp = msg
+                    .tlv(0x01)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.to_vec())
+                    .unwrap_or_else(|| vec![bearer_meta.map_or(DCM_BEARER, |(p, _)| p)]);
+                let mut reply = answer(&msg, DCM_OK)
+                    .with(0x10, reply_pdp)
                     .with(0x11, token.clone());
+                if let Some((_, sub)) = bearer_meta {
+                    reply = reply.with(0x12, sub.to_le_bytes());
+                }
                 self.reply(reply, from).await?;
-                if self.drop_lease(&token).await {
+                if let Some((pdp_id, subscription)) = self.drop_lease(&token).await {
                     // Down indication is for the deactivated req_id only;
                     // other leases on the same bearer stay up.
-                    self.indicate(&token, None).await?;
+                    self.indicate(pdp_id, subscription, &token, None).await?;
                 }
                 Ok(())
             }
@@ -1880,6 +1956,19 @@ impl<'a> Ims<'a> {
                         self.properties_sent = false;
                         self.hello_fallback_at = Some(Instant::now() + HELLO_FALLBACK_DELAY);
                     }
+                } else if let Some(p) = parse_probe_link_address(&msg) {
+                    log(format!(
+                        "DCM probe address: slot={} role={} port={}",
+                        p.slot, p.role, p.port
+                    ));
+                    if !self.probe_ports.contains(&p) {
+                        self.probe_ports.push(p);
+                    }
+                    if self.properties_sent
+                        && let Err(e) = self.send_probe_port(p).await
+                    {
+                        log(format!("DCM probe send failed: {e}"));
+                    }
                 } else {
                     log(format!(
                         "DCM link address: unparseable TLV ({})",
@@ -1892,6 +1981,28 @@ impl<'a> Ims<'a> {
         }
     }
 
+    async fn send_probe_port(&self, p: ProbePort) -> Result<(), String> {
+        let to = |port| SocketAddrV6::new(p.address, port, 0, self.index);
+        if p.role == 0 {
+            self.udp
+                .send_to(&probe(self.config), to(p.port))
+                .await
+                .map_err(|e| format!("probe port {}: {e}", p.port))?;
+            if p.port > 1 {
+                self.udp
+                    .send_to(&[0], to(p.port - 1))
+                    .await
+                    .map_err(|e| format!("probe companion port {}: {e}", p.port - 1))?;
+            }
+        } else {
+            self.udp
+                .send_to(&[0], to(p.port))
+                .await
+                .map_err(|e| format!("probe aux port {}: {e}", p.port))?;
+        }
+        Ok(())
+    }
+
     async fn send_properties(&mut self) -> Result<(), String> {
         self.hello_fallback_at = None;
         if self.properties_sent {
@@ -1900,7 +2011,8 @@ impl<'a> Ims<'a> {
         let Some(end) = &self.handshake else {
             return Ok(());
         };
-        let to = |port| SocketAddrV6::new(end.address, port, 0, self.index);
+        let end_addr = end.address;
+        let to = |port| SocketAddrV6::new(end_addr, port, 0, self.index);
         let send = async {
             self.udp
                 .send_to(&properties(end.id, self.config), to(end.port))
@@ -1911,6 +2023,14 @@ impl<'a> Ims<'a> {
             self.udp.send_to(&[0], to(PROBE_PORT_2)).await
         };
         send.await.map_err(|e| format!("handshake: {e}"))?;
+        let extra_ports = self.probe_ports.clone();
+        for p in extra_ports {
+            if !(p.role == 0 && p.port == PROBE_PORT && p.address == end_addr)
+                && let Err(e) = self.send_probe_port(p).await
+            {
+                log(format!("DCM probe send failed: {e}"));
+            }
+        }
         self.properties_sent = true;
         log("properties sent");
         Ok(())
@@ -1926,9 +2046,11 @@ impl<'a> Ims<'a> {
         &mut self,
         msg: &Message,
         token: Vec<u8>,
-    ) -> Result<(u32, u8, IpAddr, String, bool), String> {
-        if let Some((handle, mux, address, mode)) = self.reuse_bearer(msg, &token).await {
-            return Ok((handle, mux, address, mode, true));
+    ) -> Result<(u32, u8, u32, IpAddr, String, bool), String> {
+        if let Some((handle, mux, subscription, address, mode)) =
+            self.reuse_bearer(msg, &token).await
+        {
+            return Ok((handle, mux, subscription, address, mode, true));
         }
         let _ = self.drop_lease(&token).await;
         let subscription = activation_subscription(msg);
@@ -2011,7 +2133,7 @@ impl<'a> Ims<'a> {
                         mode: mode.clone(),
                         activation: msg.clone(),
                     });
-                    return Ok((handle, mux, address, mode, false));
+                    return Ok((handle, mux, subscription, address, mode, false));
                 }
                 Err(e) => {
                     let _ = data::stop(&wds, handle).await;
@@ -2036,7 +2158,7 @@ impl<'a> Ims<'a> {
         token: &[u8],
         subscription: u32,
         wanted_family: Option<u8>,
-    ) -> Option<(u32, u8, IpAddr, String, bool)> {
+    ) -> Option<(u32, u8, u32, IpAddr, String, bool)> {
         let metas: Vec<(u32, u8)> = self
             .bearers
             .iter()
@@ -2069,8 +2191,9 @@ impl<'a> Ims<'a> {
         let old = &mut self.bearers[idx];
         add_lease(&old.token, &mut old.aliases, token);
         log(format!(
-            "IMS bearer sharing live call on verbose internal 236 (mux={} handle={:#x} family=IPv{} req_id={} leases={})",
+            "IMS bearer sharing live call on verbose internal 236 (mux={} sub={} handle={:#x} family=IPv{} req_id={} leases={})",
             old.mux,
+            old.subscription,
             old.handle,
             old.family,
             format_hex_compact(token),
@@ -2078,7 +2201,14 @@ impl<'a> Ims<'a> {
         ));
         // Never stop any handle here: both the failed new start (no session
         // handle) and the owner stay up.
-        Some((old.handle, old.mux, address, "shared".to_owned(), true))
+        Some((
+            old.handle,
+            old.mux,
+            old.subscription,
+            address,
+            "shared".to_owned(),
+            true,
+        ))
     }
 
     /// A repeat of an activation for a bearer that is still live: the same
@@ -2089,7 +2219,7 @@ impl<'a> Ims<'a> {
         &self,
         msg: &Message,
         token: &[u8],
-    ) -> Option<(u32, u8, IpAddr, String)> {
+    ) -> Option<(u32, u8, u32, IpAddr, String)> {
         let old = self
             .bearers
             .iter()
@@ -2101,7 +2231,13 @@ impl<'a> Ims<'a> {
         if !still_active_address(old.address, address) {
             return None;
         }
-        Some((old.handle, old.mux, address, old.mode.clone()))
+        Some((
+            old.handle,
+            old.mux,
+            old.subscription,
+            address,
+            old.mode.clone(),
+        ))
     }
 }
 
@@ -2264,18 +2400,43 @@ mod tests {
 
     #[test]
     fn indicates_bearer_states() {
-        let up = bearer_indication(3, &[1, 2, 3, 4], Some(Ipv4Addr::new(10, 0, 0, 1).into()));
+        let pdp1 = dcm_pdp_id_for_mux(3);
+        let pdp2 = dcm_pdp_id_for_mux(5);
+        assert_eq!(pdp1, DCM_BEARER);
+        assert_eq!(pdp2, 0x17);
+
+        let up = bearer_indication(
+            3,
+            pdp2,
+            data::SUBSCRIPTION_SECONDARY,
+            &[0x64, 0, 0, 0],
+            Some(Ipv4Addr::new(10, 0, 0, 1).into()),
+        );
         assert_eq!(
             (up.kind, up.txn, up.id),
             (Kind::Indication, 3, DCM_ACTIVATE)
         );
+        assert_eq!(up.tlv(0x01), Some(&[0x17][..]));
         assert_eq!(up.tlv(0x02), Some(&DCM_OK[..]));
         assert_eq!(up.tlv(0x11).unwrap()[4..], *b"\x0810.0.0.1");
-        let v6 = bearer_indication(3, &[1, 2, 3, 4], Some("2001:db8::1".parse().unwrap()));
+        assert_eq!(up.tlv(0x12), Some(&2u32.to_le_bytes()[..]));
+
+        let v6 = bearer_indication(
+            3,
+            pdp1,
+            data::SUBSCRIPTION_PRIMARY,
+            &[0x65, 0, 0, 0],
+            Some("2001:db8::1".parse().unwrap()),
+        );
+        assert_eq!(v6.tlv(0x01), Some(&[DCM_BEARER][..]));
         assert_eq!(v6.tlv(0x11).unwrap()[..5], [1, 0, 0, 0, 11]);
-        let down = bearer_indication(4, &[1, 2, 3, 4], None);
+        assert_eq!(v6.tlv(0x12), Some(&1u32.to_le_bytes()[..]));
+
+        let down = bearer_indication(4, pdp2, data::SUBSCRIPTION_SECONDARY, &[0x64, 0, 0, 0], None);
+        assert_eq!(down.tlv(0x01), Some(&[0x17][..]));
         assert_eq!(down.tlv(0x02), Some(&DCM_DOWN[..]));
         assert_eq!(down.tlv(0x11), None);
+        assert_eq!(down.tlv(0x12), Some(&2u32.to_le_bytes()[..]));
     }
 
     #[test]
@@ -2753,5 +2914,60 @@ mod tests {
         v6_disabled.kind = Kind::Response;
         assert!(ipv6_disabled_on_profile(&v6_disabled));
         assert!(!invalid_profile_id(&v6_disabled));
+    }
+
+    #[test]
+    fn parses_per_slot_probe_link_addresses_and_pcscf4_list_0x23() {
+        // Real modem payload shape: 0x01_head = 8d23010000001966... -> port 0x238d = 9101, len 0x19 = 25
+        let addr_text = b"fe80::1234:5678:abcd:ef01";
+        assert_eq!(addr_text.len(), 0x19);
+        let mut raw_sim2_r0 = vec![0x8du8, 0x23, 0x01, 0x00, 0x00, 0x00, 0x19];
+        raw_sim2_r0.extend_from_slice(addr_text);
+        let msg_sim2_r0 = Message::request(DCM_LINK_ADDRESS)
+            .with(0x01, raw_sim2_r0.clone())
+            .with(0x10, 1u32.to_le_bytes())
+            .with(0x11, 0u32.to_le_bytes());
+        assert_eq!(parse_link_address(&msg_sim2_r0), None);
+        assert_eq!(
+            parse_probe_link_address(&msg_sim2_r0),
+            Some(ProbePort {
+                address: "fe80::1234:5678:abcd:ef01".parse().unwrap(),
+                port: 9101,
+                slot: 1,
+                role: 0,
+            })
+        );
+
+        let mut raw_sim2_r1 = vec![0x8eu8, 0x23, 0x01, 0x00, 0x00, 0x00, 0x19];
+        raw_sim2_r1.extend_from_slice(addr_text);
+        let msg_sim2_r1 = Message::request(DCM_LINK_ADDRESS)
+            .with(0x01, raw_sim2_r1)
+            .with(0x10, 1u32.to_le_bytes())
+            .with(0x11, 1u32.to_le_bytes());
+        assert_eq!(
+            parse_probe_link_address(&msg_sim2_r1),
+            Some(ProbePort {
+                address: "fe80::1234:5678:abcd:ef01".parse().unwrap(),
+                port: 9102,
+                slot: 1,
+                role: 1,
+            })
+        );
+
+        // Handshake packets carrying TLV 0x12 are handled by parse_link_address, not probe parser.
+        let with_id = msg_sim2_r0.with(0x12, [0x7f, 0xff]);
+        assert_eq!(parse_probe_link_address(&with_id), None);
+        assert!(parse_link_address(&with_id).is_some());
+
+        // 9-byte TLV 0x23: count=2 + two IPv4 P-CSCF addresses.
+        let mut pcscf4_list = vec![2u8];
+        pcscf4_list.extend_from_slice(&Ipv4Addr::new(10, 10, 1, 1).to_bits().to_le_bytes());
+        pcscf4_list.extend_from_slice(&Ipv4Addr::new(10, 10, 1, 2).to_bits().to_le_bytes());
+        let wds_v4 = Message::request(WDS_GET_CURRENT_SETTINGS).with(0x23, pcscf4_list);
+        let summary = bearer_settings_summary(&wds_v4);
+        assert!(
+            summary.contains("pcscf4_list(0x23)=present([10.10.1.1,10.10.1.2])"),
+            "{summary}"
+        );
     }
 }
