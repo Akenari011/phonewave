@@ -18,7 +18,7 @@ use crate::iio;
 use crate::orientation::Classifier;
 use crate::pb::{self, Value};
 use crate::qmi;
-use crate::ssc::{self, Attributes, Core, Event, Uid, attr, msg};
+use crate::ssc::{self, Attributes, Core, EnableOpts, Event, Uid, attr, msg};
 use crate::usf::{self, Hub, Registry};
 
 /// Where readings come from: one data type on the sensor hub.
@@ -231,6 +231,8 @@ struct Sensor {
     /// The hub has answered whether it has it.
     looked_up: bool,
     on: bool,
+    active_batch_us: Option<u32>,
+    active_wakeup: bool,
 }
 
 impl Sensor {
@@ -677,10 +679,11 @@ impl Daemon {
                 .await
                 .map_err(|e| format!("looking up {}: {e}", source.data_type()))?;
         }
+        let mut gone = std::pin::pin!(core.gone());
         loop {
             let core_wake = async {
                 future::or(async { Wake::Events(core.events().await) }, async {
-                    let _ = core.gone().await;
+                    let _ = gone.as_mut().await;
                     Wake::Gone
                 })
                 .await
@@ -816,6 +819,30 @@ impl State {
             .is_some_and(|s| s.looked_up && !s.known())
     }
 
+    /// Chooses ADSP batching period (in us) and suspend-wakeup delivery for a source
+    /// based on active claims: orientation-only accel batches at 250 ms (4 Hz),
+    /// ambient/back light batches at 500 ms (2 Hz), motion/compass batch at 33-50 ms.
+    fn ssc_policy(&self, source: Source) -> (Option<u32>, bool) {
+        let has_claim = |k| self.claims.get(&k).is_some_and(|c| !c.is_empty());
+        match source {
+            Source::Accel => {
+                if has_claim(Kind::Accel) || has_claim(Kind::Compass) {
+                    (Some(33_000), false)
+                } else {
+                    (Some(250_000), false)
+                }
+            }
+            Source::Gyro | Source::Mag => (Some(33_000), false),
+            Source::RotationVector => (Some(50_000), false),
+            Source::Light | Source::WiseRgb | Source::AmbientLightRaw | Source::BackLightStrm => {
+                (Some(500_000), false)
+            }
+            Source::GyroCal | Source::MagCal => (None, false),
+            Source::Proximity => (None, true),
+            _ => (None, true),
+        }
+    }
+
     /// Starts the claimed sensors that are ready and stops the rest.
     async fn sync(&mut self, hub: Hubs<'_>) {
         for source in Source::ALL {
@@ -832,17 +859,30 @@ impl State {
                     .get(&Source::Light)
                     .is_some_and(|s| s.looked_up && !s.available);
             let blocked = self.light_blocked(source);
+            let (batch_period_us, wakeup) = self.ssc_policy(source);
             let sensor = self.sensors.entry(source).or_default();
             if !sensor.known() {
                 continue;
             }
             let want = !self.suspended && claimed && !stand_in && !blocked && sensor.ready();
-            if want == sensor.on {
+            let reconfig = want
+                && sensor.on
+                && matches!(hub, Hubs::Ssc(_))
+                && (sensor.active_batch_us != batch_period_us || sensor.active_wakeup != wakeup);
+            if want == sensor.on && !reconfig {
                 continue;
             }
             let done = match (hub, sensor.uid, sensor.usf.as_mut()) {
                 (Hubs::Ssc(core), Some(uid), _) => if want {
-                    core.enable(uid, sensor.rate()).await
+                    core.enable_with_opts(
+                        uid,
+                        EnableOpts {
+                            rate: sensor.rate(),
+                            batch_period_us,
+                            wakeup,
+                        },
+                    )
+                    .await
                 } else {
                     core.disable(uid).await
                 }
@@ -864,12 +904,23 @@ impl State {
                 _ => continue,
             };
             match done {
-                Ok(()) => sensor.on = want,
+                Ok(()) => {
+                    sensor.on = want;
+                    if want {
+                        sensor.active_batch_us = batch_period_us;
+                        sensor.active_wakeup = wakeup;
+                    } else {
+                        sensor.active_batch_us = None;
+                        sensor.active_wakeup = false;
+                    }
+                }
                 Err(e) => {
                     let verb = if want { "starting" } else { "stopping" };
                     eprintln!("steinerd: {verb} {}: {e}", source.data_type());
                     // A failed stop still leaves no one listening.
                     sensor.on = false;
+                    sensor.active_batch_us = None;
+                    sensor.active_wakeup = false;
                 }
             }
             // Nothing reads a stopped sensor: the next claim starts without

@@ -168,6 +168,22 @@ pub struct Client {
     waiting: RefCell<HashMap<u16, async_channel::Sender<Message>>>,
     queued: async_channel::Sender<Message>,
     indications: async_channel::Receiver<Message>,
+    rx_buf: RefCell<Vec<u8>>,
+}
+
+/// Returns the reusable receive buffer to the client even when a future is dropped.
+struct RxBufGuard<'a> {
+    slot: &'a RefCell<Vec<u8>>,
+    buf: Vec<u8>,
+}
+
+impl Drop for RxBufGuard<'_> {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if !buf.is_empty() {
+            self.slot.replace(buf);
+        }
+    }
 }
 
 impl Client {
@@ -180,44 +196,53 @@ impl Client {
             waiting: RefCell::default(),
             queued,
             indications,
+            rx_buf: RefCell::new(vec![0u8; 65536]),
         })
     }
 
-    /// Reads and routes datagrams until the socket fails.
-    async fn pump(&self) -> Error {
-        let mut buf = vec![0u8; 65536];
-        loop {
-            let (n, from) = match self.sock.recv_from(&mut buf).await {
-                Ok(got) => got,
-                Err(e) => return Error::Io(e),
-            };
-            if from != self.service {
-                continue;
-            }
-            let Ok(msg) = Message::decode(&buf[..n]) else {
-                continue;
-            };
-            match msg.kind {
-                Kind::Response => {
-                    if let Some(tx) = self.waiting.borrow_mut().remove(&msg.txn) {
-                        let _ = tx.try_send(msg);
-                    }
-                }
-                Kind::Indication => {
-                    let _ = self.queued.try_send(msg);
-                }
-                Kind::Request => {}
-            }
+    fn take_rx_buf(&self) -> RxBufGuard<'_> {
+        let mut buf = self.rx_buf.take();
+        if buf.len() < 65536 {
+            buf.resize(65536, 0);
         }
+        RxBufGuard {
+            slot: &self.rx_buf,
+            buf,
+        }
+    }
+
+    /// Reads and routes a single datagram from the socket without spinning into EAGAIN.
+    async fn pump_one(&self) -> Result<(), Error> {
+        let mut guard = self.take_rx_buf();
+        let (n, from) = self.sock.recv_from(&mut guard.buf).await?;
+        if from != self.service {
+            return Ok(());
+        }
+        let Ok(msg) = Message::decode(&guard.buf[..n]) else {
+            return Ok(());
+        };
+        match msg.kind {
+            Kind::Response => {
+                if let Some(tx) = self.waiting.borrow_mut().remove(&msg.txn) {
+                    let _ = tx.try_send(msg);
+                }
+            }
+            Kind::Indication => {
+                let _ = self.queued.try_send(msg);
+            }
+            Kind::Request => {}
+        }
+        Ok(())
     }
 
     /// The next indication from the service.
     pub async fn indication(&self) -> Result<Message, Error> {
-        future::or(
-            async { self.indications.recv().await.map_err(|_| Error::Timeout) },
-            async { Err(self.pump().await) },
-        )
-        .await
+        loop {
+            if let Ok(msg) = self.indications.try_recv() {
+                return Ok(msg);
+            }
+            self.pump_one().await?;
+        }
     }
 
     /// Sends a request and waits for its response, whatever its result.
@@ -231,13 +256,19 @@ impl Client {
         self.waiting.borrow_mut().insert(txn, tx);
         let _forget = Forget { client: self, txn };
         self.sock.send_to(&msg.encode(), self.service).await?;
-        let reply = async { rx.recv().await.map_err(|_| Error::Timeout) };
-        let pump = async { Err(self.pump().await) };
+        let wait_reply = async {
+            loop {
+                if let Ok(reply) = rx.try_recv() {
+                    return Ok(reply);
+                }
+                self.pump_one().await?;
+            }
+        };
         let timer = async {
             Timer::after(timeout).await;
             Err(Error::Timeout)
         };
-        future::or(future::or(reply, pump), timer).await
+        future::or(wait_reply, timer).await
     }
 
     /// `request`, then the response's result.

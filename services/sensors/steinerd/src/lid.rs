@@ -19,7 +19,7 @@ use async_io::Timer;
 use futures_lite::future;
 
 use crate::pb::{self, Value};
-use crate::ssc::{self, Core, msg};
+use crate::ssc::{self, Core, EnableOpts, msg};
 
 const CLOSE_ANGLE: f32 = 5.0;
 const OPEN_ANGLE: f32 = 90.0;
@@ -307,23 +307,34 @@ async fn bridge(
         }
     }
     let uid = uids[0];
-    core.enable(uid, None)
-        .await
-        .map_err(|e| format!("enable {}: {e}", sensor.name()))?;
-    eprintln!("steinerd: lid bridge enabled {} uid={uid}", sensor.name());
+    core.enable_with_opts(
+        uid,
+        EnableOpts {
+            rate: None,
+            batch_period_us: Some(200_000),
+            wakeup: true,
+        },
+    )
+    .await
+    .map_err(|e| format!("enable {}: {e}", sensor.name()))?;
+    eprintln!(
+        "steinerd: lid bridge enabled {} uid={uid} (batch=200ms)",
+        sensor.name()
+    );
+    let mut gone = std::pin::pin!(core.gone());
     loop {
-        let batch = future::or(
+        let events = match future::or(
             async { Some(core.events().await) },
             async {
-                Timer::after(Duration::from_secs(5)).await;
+                let _ = gone.as_mut().await;
                 None
             },
         )
-        .await;
-        let events = match batch {
+        .await
+        {
             Some(Ok(events)) => events,
             Some(Err(e)) => return Err(format!("events: {e}")),
-            None => continue,
+            None => return Err("sensor core left the bus".into()),
         };
         for event in events {
             if event.uid != uid {

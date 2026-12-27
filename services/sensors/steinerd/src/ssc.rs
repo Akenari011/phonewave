@@ -52,6 +52,18 @@ pub mod attr {
 
 const PROCESSOR_APPS: u64 = 1;
 const SUSPEND_WAKEUP: u64 = 0;
+const SUSPEND_NO_WAKEUP: u64 = 1;
+
+/// Options for enabling an SSC sensor stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EnableOpts {
+    /// Sample rate in Hz for continuous sensors; `None` for on-change.
+    pub rate: Option<f32>,
+    /// Optional ADSP batching period in microseconds (`sns_std_request.batching`).
+    pub batch_period_us: Option<u32>,
+    /// Whether events may wake the AP from suspend (`SNS_CLIENT_DELIVERY_WAKEUP`).
+    pub wakeup: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Uid {
@@ -270,6 +282,57 @@ impl Core {
         }
     }
 
+    /// Builds one encoded `sns_client_request_msg`.
+    fn encode_request(
+        uid: Uid,
+        msg_id: u32,
+        payload: &[u8],
+        passive: bool,
+        batch_period_us: Option<u32>,
+        wakeup: bool,
+    ) -> Vec<u8> {
+        let config = Writer::new()
+            .varint(1, PROCESSOR_APPS)
+            .varint(2, if wakeup { SUSPEND_WAKEUP } else { SUSPEND_NO_WAKEUP });
+        let mut body = Writer::new();
+        if let Some(period_us) = batch_period_us
+            && period_us > 0
+        {
+            let batch = Writer::new()
+                .varint(1, u64::from(period_us))
+                .varint(2, u64::from(period_us.saturating_mul(2)));
+            body = body.message(1, batch);
+        }
+        body = body.bytes(2, payload);
+        if passive {
+            body = body.bool(3, true);
+        }
+        Writer::new()
+            .message(1, uid.encode())
+            .fixed32(2, msg_id)
+            .message(3, config)
+            .message(4, body)
+            .finish()
+    }
+
+    /// Sends one message to one sensor with explicit batching and wakeup delivery options.
+    pub async fn send_with_opts(
+        &self,
+        uid: Uid,
+        msg_id: u32,
+        payload: &[u8],
+        passive: bool,
+        batch_period_us: Option<u32>,
+        wakeup: bool,
+    ) -> Result<(), qmi::Error> {
+        let request = Self::encode_request(uid, msg_id, payload, passive, batch_period_us, wakeup);
+        let msg = Message::request(QMI_REQUEST)
+            .with(0x01, length_prefixed(&request))
+            .with(0x10, [REPORT_LARGE]);
+        self.client.call(msg, ANSWER).await?;
+        Ok(())
+    }
+
     /// Sends one message to one sensor.
     pub async fn send(
         &self,
@@ -278,24 +341,8 @@ impl Core {
         payload: &[u8],
         passive: bool,
     ) -> Result<(), qmi::Error> {
-        let config = Writer::new()
-            .varint(1, PROCESSOR_APPS)
-            .varint(2, SUSPEND_WAKEUP);
-        let mut body = Writer::new().bytes(2, payload);
-        if passive {
-            body = body.bool(3, true);
-        }
-        let request = Writer::new()
-            .message(1, uid.encode())
-            .fixed32(2, msg_id)
-            .message(3, config)
-            .message(4, body)
-            .finish();
-        let msg = Message::request(QMI_REQUEST)
-            .with(0x01, length_prefixed(&request))
-            .with(0x10, [REPORT_LARGE]);
-        self.client.call(msg, ANSWER).await?;
-        Ok(())
+        self.send_with_opts(uid, msg_id, payload, passive, None, true)
+            .await
     }
 
     /// The events of the next indication. An indication the daemon cannot
@@ -396,16 +443,47 @@ impl Core {
         .await
     }
 
+    /// Starts a sensor's stream with explicit batching and suspend-delivery options.
+    pub async fn enable_with_opts(&self, uid: Uid, opts: EnableOpts) -> Result<(), qmi::Error> {
+        match opts.rate {
+            Some(hz) => {
+                let config = Writer::new().float(1, hz).finish();
+                self.send_with_opts(
+                    uid,
+                    msg::ENABLE_CONTINUOUS,
+                    &config,
+                    false,
+                    opts.batch_period_us,
+                    opts.wakeup,
+                )
+                .await
+            }
+            None => {
+                self.send_with_opts(
+                    uid,
+                    msg::ENABLE_ON_CHANGE,
+                    &[],
+                    false,
+                    opts.batch_period_us,
+                    opts.wakeup,
+                )
+                .await
+            }
+        }
+    }
+
     /// Starts a sensor's stream: at `rate` Hz for a continuous sensor, on
     /// every change for an on-change one.
     pub async fn enable(&self, uid: Uid, rate: Option<f32>) -> Result<(), qmi::Error> {
-        match rate {
-            Some(hz) => {
-                let config = Writer::new().float(1, hz).finish();
-                self.send(uid, msg::ENABLE_CONTINUOUS, &config, false).await
-            }
-            None => self.send(uid, msg::ENABLE_ON_CHANGE, &[], false).await,
-        }
+        self.enable_with_opts(
+            uid,
+            EnableOpts {
+                rate,
+                batch_period_us: None,
+                wakeup: true,
+            },
+        )
+        .await
     }
 
     pub async fn disable(&self, uid: Uid) -> Result<(), qmi::Error> {
@@ -523,5 +601,19 @@ mod tests {
         assert!("abcd".parse::<Uid>().is_err());
         assert!("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz".parse::<Uid>().is_err());
         assert!("éééééééééééééééé".parse::<Uid>().is_err());
+    }
+
+    #[test]
+    fn encodes_batch_and_delivery_options() {
+        let uid = Uid { low: 1, high: 2 };
+        let req = Core::encode_request(uid, msg::ENABLE_CONTINUOUS, b"x", false, Some(250_000), false);
+        let susp = pb::field(&req, 3).and_then(Value::as_bytes).unwrap();
+        assert_eq!(pb::field(susp, 1).and_then(Value::as_u64), Some(PROCESSOR_APPS));
+        assert_eq!(pb::field(susp, 2).and_then(Value::as_u64), Some(SUSPEND_NO_WAKEUP));
+        let body = pb::field(&req, 4).and_then(Value::as_bytes).unwrap();
+        let batch = pb::field(body, 1).and_then(Value::as_bytes).unwrap();
+        assert_eq!(pb::field(batch, 1).and_then(Value::as_u64), Some(250_000));
+        assert_eq!(pb::field(batch, 2).and_then(Value::as_u64), Some(500_000));
+        assert_eq!(pb::field(body, 2).and_then(Value::as_bytes), Some(&b"x"[..]));
     }
 }
