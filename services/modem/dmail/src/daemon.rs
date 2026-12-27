@@ -2633,6 +2633,10 @@ impl Life {
 
     async fn on_voice(&mut self, d: &Daemon<'_>, msg: Message) {
         if msg.id == voice::ALL_CALL_STATUS_IND {
+            let summary = voice::summarize_status_ind(&msg);
+            if !summary.is_empty() {
+                eprintln!("dmail: sim {} voice raw: {summary}", self.primary_slot);
+            }
             self.handle_primary_voice_listed(d, voice::parse_status(&msg))
                 .await;
         }
@@ -2640,6 +2644,11 @@ impl Life {
 
     async fn on_voice_secondary(&mut self, d: &Daemon<'_>, msg: Message) {
         if msg.id == voice::ALL_CALL_STATUS_IND {
+            let sec_slot = self.secondary.as_ref().map_or(2, |s| s.slot);
+            let summary = voice::summarize_status_ind(&msg);
+            if !summary.is_empty() {
+                eprintln!("dmail: sim {sec_slot} voice raw: {summary}");
+            }
             self.update_calls_secondary(d, voice::parse_status(&msg)).await;
         }
     }

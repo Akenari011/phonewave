@@ -91,6 +91,7 @@ const DCM: u32 = 0x302;
 const DCM_VERSION: u8 = 1;
 const DCM_ACTIVATE: u16 = 0x20;
 const DCM_DEACTIVATE: u16 = 0x21;
+const DCM_GET_IP_ADDRESS: u16 = 0x22;
 const DCM_LINK_ADDRESS: u16 = 0x23;
 /// The bearer's id in the connection manager's messages.
 const DCM_BEARER: u8 = 0x15;
@@ -621,6 +622,15 @@ fn answer(request: &Message, result: [u8; 4]) -> Message {
     reply
 }
 
+fn encode_dcm_addr_info(address: IpAddr) -> Vec<u8> {
+    let text = address.to_string();
+    let family: u32 = if address.is_ipv6() { 1 } else { 0 };
+    let mut value = family.to_le_bytes().to_vec();
+    value.push(text.len() as u8);
+    value.extend_from_slice(text.as_bytes());
+    value
+}
+
 /// The bearer's state for the modem: up with `address`, or down. The address
 /// goes as text after its family, 0 for IPv4 and 1 for IPv6, as Android
 /// numbers them. Carries the bearer's `pdp_id` (`TLV 0x01`) and 1-based
@@ -637,17 +647,40 @@ fn bearer_indication(
         .with(0x01, [pdp_id])
         .with(0x10, token);
     if let Some(address) = address {
-        let text = address.to_string();
-        let family: u32 = if address.is_ipv6() { 1 } else { 0 };
-        let mut value = family.to_le_bytes().to_vec();
-        value.push(text.len() as u8);
-        value.extend_from_slice(text.as_bytes());
-        ind = ind.with(0x11, value);
+        ind = ind.with(0x11, encode_dcm_addr_info(address));
     }
     ind = ind.with(0x12, subscription.to_le_bytes());
     ind.kind = Kind::Indication;
     ind.txn = txn;
     ind
+}
+
+/// `QMI_IMS_DCM_GET_IP_ADDRESS_IND_V01` (`0x0022`): `TLV 0x01 = pdp_id (u8)`,
+/// `TLV 0x10 = imsdcm_addr_type_v01` (`family u32 LE + len u8 + ascii IP`).
+fn get_ip_address_indication(txn: u16, pdp_id: u8, address: IpAddr) -> Message {
+    let mut ind = Message::request(DCM_GET_IP_ADDRESS)
+        .with(0x01, [pdp_id])
+        .with(0x10, encode_dcm_addr_info(address));
+    ind.kind = Kind::Indication;
+    ind.txn = txn;
+    ind
+}
+
+/// Compact hex preview of a DCM request's TLVs (up to 16 bytes per TLV) for diagnostics.
+fn dcm_tlv_preview(msg: &Message) -> String {
+    let parts: Vec<String> = msg
+        .tlvs()
+        .map(|(tag, val)| {
+            let head = &val[..val.len().min(16)];
+            let suffix = if val.len() > 16 { ".." } else { "" };
+            format!("{tag:#04x}({}B)={}{suffix}", val.len(), format_hex_compact(head))
+        })
+        .collect();
+    if parts.is_empty() {
+        "none".to_owned()
+    } else {
+        parts.join(" ")
+    }
 }
 
 /// The running session's address: IPv6 in TLV 0x25 with its prefix length.
@@ -918,11 +951,24 @@ fn parse_profile_settings(msg: &Message) -> WdsProfileSettings {
     WdsProfileSettings { apn, pdp_type }
 }
 
+/// Picks the IP family order for an IMS bearer start based on the discovered
+/// 3GPP IMS profile's native `pdp_type`:
+/// - `Some(0)` (IPv4-only stock profile, e.g. carrier HSS disallowing IPv6 IMS
+///   with `internal 210`) tries IPv4 first so it never trips an unnecessary IPv6
+///   rejection before bringing up the bearer.
+/// - `Some(3)` (IPv4v6), `Some(2)` (IPv6), or unknown keeps IPv6 first.
+fn bearer_family_order(pdp_type: Option<u8>) -> [u8; 2] {
+    if pdp_type == Some(PDP_TYPE_IPV4) {
+        [IPV4, IPV6]
+    } else {
+        [IPV6, IPV4]
+    }
+}
+
 /// Discovers the first 3GPP profile whose APN equals `ims` (case-insensitive)
-/// on the bound subscription's WDS client, upgrading any IPv4-only (`pdp=0`)
-/// IMS profile to dual-stack `IPv4v6` (`pdp=3`) so IPv6 IMS bearers are not
-/// rejected with `internal 231` on IPv6-only carrier IMS networks.
-async fn discover_ims_profile(wds: &Client, subscription: u32) -> Option<u8> {
+/// on the bound subscription's WDS client, returning `(profile_index, pdp_type)`
+/// without mutating carrier-provisioned `pdp_type` upfront.
+async fn discover_ims_profile(wds: &Client, subscription: u32) -> Option<(u8, Option<u8>)> {
     let list_reply = match wds.call(profile_list_request(PROFILE_TYPE_3GPP), TIMEOUT).await {
         Ok(reply) => reply,
         Err(e) => {
@@ -948,42 +994,15 @@ async fn discover_ims_profile(wds: &Client, subscription: u32) -> Option<u8> {
             .ok()
             .map(|reply| parse_profile_settings(&reply));
         let apn = settings.as_ref().and_then(|s| s.apn.as_deref());
-        let mut pdp = settings.as_ref().and_then(|s| s.pdp_type);
+        let pdp = settings.as_ref().and_then(|s| s.pdp_type);
         let is_ims = apn.is_some_and(|a| a.eq_ignore_ascii_case(BEARER_APN));
-        if is_ims && pdp == Some(PDP_TYPE_IPV4) {
-            match wds
-                .call(
-                    modify_profile_pdp_request(
-                        PROFILE_TYPE_3GPP,
-                        entry.profile_index,
-                        PDP_TYPE_IPV4V6,
-                    ),
-                    TIMEOUT,
-                )
-                .await
-            {
-                Ok(_) => {
-                    log(format!(
-                        "WDS[sub={subscription}] upgraded IMS profile {} pdp_type 0 (IPv4) -> 3 (IPv4v6)",
-                        entry.profile_index
-                    ));
-                    pdp = Some(PDP_TYPE_IPV4V6);
-                }
-                Err(e) => {
-                    log(format!(
-                        "WDS[sub={subscription}] modify IMS profile {} pdp_type failed: {e}",
-                        entry.profile_index
-                    ));
-                }
-            }
-        }
         let apn_disp = apn.unwrap_or("-");
         match pdp {
             Some(p) => summary.push(format!("{}={apn_disp}(pdp={p})", entry.profile_index)),
             None => summary.push(format!("{}={apn_disp}", entry.profile_index)),
         }
         if matched.is_none() && is_ims {
-            matched = Some(entry.profile_index);
+            matched = Some((entry.profile_index, pdp));
         }
     }
     if summary.is_empty() {
@@ -997,9 +1016,8 @@ async fn discover_ims_profile(wds: &Client, subscription: u32) -> Option<u8> {
     matched
 }
 
-/// Proactively upgrades any IPv4-only (`pdp=0`) 3GPP IMS profile on primary
-/// and secondary subscriptions at IMS startup so the modem's internal IMS
-/// stack sees IPv6 capability immediately without waiting for `DCM_ACTIVATE`.
+/// Logs the provisioned 3GPP WDS profiles on primary and secondary subscriptions
+/// at IMS startup (read-only; preserves carrier-provisioned `pdp_type`).
 async fn precheck_dual_sim_ims_profiles() {
     for sub in [data::SUBSCRIPTION_PRIMARY, data::SUBSCRIPTION_SECONDARY] {
         let Ok(wds) = client(service::WDS, "WDS").await else {
@@ -1141,15 +1159,44 @@ struct Bearer {
 
 const SECONDARY_BEARER_MUX: u8 = 5;
 
+/// Optional diagnostic filter `DMAIL_IMS_ONLY_SUB` (`"1"` or `"2"`).
+/// When unset, both SIM subscriptions may activate concurrent IMS bearers.
+/// When set, only the selected subscription activates IMS and gets the primary
+/// `mux=3` (`pdp_id=0x15`) channel for single-SIM parity diagnostics.
+fn parse_ims_only_sub(raw: Option<&str>) -> Option<u32> {
+    match raw.map(str::trim) {
+        Some("1") => Some(data::SUBSCRIPTION_PRIMARY),
+        Some("2") => Some(data::SUBSCRIPTION_SECONDARY),
+        _ => None,
+    }
+}
+
+fn ims_only_subscription() -> Option<u32> {
+    parse_ims_only_sub(std::env::var("DMAIL_IMS_ONLY_SUB").ok().as_deref())
+}
+
 #[cfg(test)]
 fn alloc_bearer_mux(used: &[u8]) -> Option<u8> {
     BEARER_MUX_POOL.iter().copied().find(|m| !used.contains(m))
 }
 
+#[cfg(test)]
+fn alloc_bearer_mux_for_sub(used: &[u8], subscription: u32) -> Option<u8> {
+    alloc_bearer_mux_for_sub_with_only(used, subscription, None)
+}
+
 /// Allocates a deterministic IMS bearer mux per SIM subscription so boot-time
 /// activation ordering never swaps primary (`mux=3, pdp_id=0x15`) and secondary
-/// (`mux=5, pdp_id=0x17`) channels.
-fn alloc_bearer_mux_for_sub(used: &[u8], subscription: u32) -> Option<u8> {
+/// (`mux=5, pdp_id=0x17`) channels. When `only_sub == Some(subscription)`,
+/// assigns `BEARER_MUX` (`mux=3, pdp_id=0x15`) directly to match single-SIM layout.
+fn alloc_bearer_mux_for_sub_with_only(
+    used: &[u8],
+    subscription: u32,
+    only_sub: Option<u32>,
+) -> Option<u8> {
+    if only_sub == Some(subscription) {
+        return BEARER_MUX_POOL.iter().copied().find(|m| !used.contains(m));
+    }
     let preferred = if subscription == data::SUBSCRIPTION_SECONDARY {
         SECONDARY_BEARER_MUX
     } else {
@@ -1519,6 +1566,29 @@ impl<'a> Ims<'a> {
         Some((pdp_id, subscription))
     }
 
+    /// Stops and removes a physical bearer matched by its 1-byte `pdp_id`
+    /// (`TLV 0x01` in `QMI_IMS_DCM_PDP_DEACTIVATE_REQ_V01`). Returns
+    /// `(pdp_id, subscription, all_leases)` when a matching bearer existed.
+    async fn drop_bearer_by_pdp_id(&mut self, pdp_id: u8) -> Option<(u8, u32, Vec<Vec<u8>>)> {
+        let idx = self
+            .bearers
+            .iter()
+            .position(|b| dcm_pdp_id_for_mux(b.mux) == pdp_id)?;
+        let b = self.bearers.remove(idx);
+        let leases = all_leases(&b.token, &b.aliases);
+        log(format!(
+            "IMS bearer deactivated by pdp_id={pdp_id:#04x} (mux={} sub={} handle={:#x} leases={}); stopping",
+            b.mux,
+            b.subscription,
+            b.handle,
+            leases.len()
+        ));
+        if let Err(e) = data::stop(&b.wds, b.handle).await {
+            log(format!("stopping the IMS bearer mux={}: {e}", b.mux));
+        }
+        Some((pdp_id, b.subscription, leases))
+    }
+
     /// Answers the modem and follows registration until something fails.
     async fn serve(
         &mut self,
@@ -1547,6 +1617,11 @@ impl<'a> Ims<'a> {
         let mut attempt = Attempt::start_with_pause(*attempt_pause);
         let mut sec_attempt = Attempt::start_with_pause(*attempt_pause);
         let mut reconnect = ReconnectWatch::new(*reconnect_step);
+        if let Some(sub) = ims_only_subscription() {
+            log(format!(
+                "single-SIM IMS filter active: DMAIL_IMS_ONLY_SUB={sub}"
+            ));
+        }
         precheck_dual_sim_ims_profiles().await;
         match self
             .imsa
@@ -1897,12 +1972,19 @@ impl<'a> Ims<'a> {
             DCM_ACTIVATE => {
                 let token = msg.tlv(0x10).unwrap_or(&[0; 4]).to_vec();
                 let apn = activation_apn(&msg).unwrap_or_default();
+                let req_sub = activation_subscription(&msg);
+                let only_sub = ims_only_subscription();
                 // A failure after a success reply resets the phone: refuse in
                 // the reply itself.
-                let started = if apn.eq_ignore_ascii_case(BEARER_APN) {
-                    self.start_bearer(&msg, token.clone()).await
-                } else {
+                let started = if !apn.eq_ignore_ascii_case(BEARER_APN) {
                     Err(format!("no bearer for APN {apn:?}"))
+                } else if only_sub.is_some_and(|want| want != req_sub) {
+                    Err(format!(
+                        "skipping sub={req_sub} due to DMAIL_IMS_ONLY_SUB={}",
+                        only_sub.unwrap_or(0)
+                    ))
+                } else {
+                    self.start_bearer(&msg, token.clone()).await
                 };
                 let tok_hex = format_hex_compact(&token);
                 log(format!(
@@ -1939,30 +2021,102 @@ impl<'a> Ims<'a> {
                 }
             }
             DCM_DEACTIVATE => {
-                let token = msg.tlv(0x10).unwrap_or(&[0; 4]).to_vec();
-                let bearer_meta = self
-                    .bearers
-                    .iter()
-                    .find(|b| b.token == token || b.aliases.iter().any(|t| t == &token))
-                    .map(|b| (dcm_pdp_id_for_mux(b.mux), b.subscription));
-                let reply_pdp = msg
-                    .tlv(0x01)
-                    .filter(|v| !v.is_empty())
-                    .map(|v| v.to_vec())
-                    .unwrap_or_else(|| vec![bearer_meta.map_or(DCM_BEARER, |(p, _)| p)]);
-                let mut reply = answer(&msg, DCM_OK)
-                    .with(0x10, reply_pdp)
-                    .with(0x11, token.clone());
-                if let Some((_, sub)) = bearer_meta {
+                let req_pdp = msg.tlv(0x01).and_then(|v| v.first().copied());
+                let raw_tok = msg.tlv(0x10);
+                log(format!(
+                    "DCM deactivate: txn={} pdp_id={:?} tlvs={} preview=[{}]",
+                    msg.txn,
+                    req_pdp,
+                    tlv_shapes(&msg),
+                    dcm_tlv_preview(&msg)
+                ));
+                let matched_by_tok = raw_tok
+                    .filter(|t| valid_token(t))
+                    .and_then(|tok| {
+                        self.bearers
+                            .iter()
+                            .find(|b| b.token == tok || b.aliases.iter().any(|a| a == tok))
+                            .map(|b| (dcm_pdp_id_for_mux(b.mux), b.subscription, tok.to_vec()))
+                    });
+                let matched_by_pdp = req_pdp.and_then(|pdp| {
+                    self.bearers
+                        .iter()
+                        .find(|b| dcm_pdp_id_for_mux(b.mux) == pdp)
+                        .map(|b| (pdp, b.subscription))
+                });
+                let reply_pdp = req_pdp
+                    .or_else(|| matched_by_tok.as_ref().map(|(p, _, _)| *p))
+                    .unwrap_or(DCM_BEARER);
+                let mut reply = answer(&msg, DCM_OK).with(0x10, [reply_pdp]);
+                if let Some(tok) = raw_tok.filter(|t| valid_token(t)) {
+                    reply = reply.with(0x11, tok.to_vec());
+                }
+                if let Some(sub) = matched_by_tok
+                    .as_ref()
+                    .map(|(_, s, _)| *s)
+                    .or_else(|| matched_by_pdp.map(|(_, s)| s))
+                {
                     reply = reply.with(0x12, sub.to_le_bytes());
                 }
                 self.reply(reply, from).await?;
-                if let Some((pdp_id, subscription)) = self.drop_lease(&token).await {
-                    // Down indication is for the deactivated req_id only;
-                    // other leases on the same bearer stay up.
-                    self.indicate(pdp_id, subscription, &token, None).await?;
+                if let Some((_, _, tok)) = matched_by_tok {
+                    if let Some((pdp_id, subscription)) = self.drop_lease(&tok).await {
+                        // Down indication is for the deactivated req_id only;
+                        // other leases on the same bearer stay up.
+                        self.indicate(pdp_id, subscription, &tok, None).await?;
+                    }
+                } else if let Some(pdp) = req_pdp
+                    && let Some((pdp_id, subscription, leases)) =
+                        self.drop_bearer_by_pdp_id(pdp).await
+                {
+                    for leased in leases {
+                        self.indicate(pdp_id, subscription, &leased, None).await?;
+                    }
                 }
                 Ok(())
+            }
+            DCM_GET_IP_ADDRESS => {
+                let req_pdp = msg.tlv(0x01).and_then(|v| v.first().copied());
+                log(format!(
+                    "DCM get_ip_address: txn={} pdp_id={:?} tlvs={} preview=[{}]",
+                    msg.txn,
+                    req_pdp,
+                    tlv_shapes(&msg),
+                    dcm_tlv_preview(&msg)
+                ));
+                let found = req_pdp.and_then(|pdp| {
+                    self.bearers
+                        .iter()
+                        .position(|b| dcm_pdp_id_for_mux(b.mux) == pdp)
+                });
+                if let Some(idx) = found {
+                    let pdp_id = req_pdp.unwrap();
+                    let address = match bearer_address(
+                        &self.bearers[idx].wds,
+                        self.bearers[idx].family,
+                    )
+                    .await
+                    {
+                        Ok(addr) if !addr.is_unspecified() => addr,
+                        _ => self.bearers[idx].address,
+                    };
+                    log(format!(
+                        "DCM get_ip_address: pdp_id={pdp_id:#04x} mux={} sub={} family=IPv{}",
+                        self.bearers[idx].mux,
+                        self.bearers[idx].subscription,
+                        self.bearers[idx].family
+                    ));
+                    self.reply(answer(&msg, DCM_OK), from).await?;
+                    self.txn = self.txn.wrapping_add(1);
+                    self.reply(get_ip_address_indication(self.txn, pdp_id, address), from)
+                        .await
+                } else {
+                    log(format!(
+                        "DCM get_ip_address: no active bearer for pdp_id={req_pdp:?} (active={})",
+                        self.bearers.len()
+                    ));
+                    self.reply(answer(&msg, DCM_FAILED), from).await
+                }
             }
             DCM_LINK_ADDRESS => {
                 self.reply(answer(&msg, DCM_OK), from).await?;
@@ -2004,7 +2158,15 @@ impl<'a> Ims<'a> {
                 }
                 Ok(())
             }
-            _ => self.reply(answer(&msg, DCM_OK), from).await,
+            other => {
+                log(format!(
+                    "DCM unhandled request {other:#06x}: txn={} tlvs={} preview=[{}]",
+                    msg.txn,
+                    tlv_shapes(&msg),
+                    dcm_tlv_preview(&msg)
+                ));
+                self.reply(answer(&msg, DCM_OK), from).await
+            }
         }
     }
 
@@ -2067,8 +2229,9 @@ impl<'a> Ims<'a> {
     /// Exact repeats of a live primary activation reuse it; an explicit
     /// internal 236 (call already present) on a family with a live bearer
     /// shares that bearer for `token` as an extra lease without stopping any
-    /// handle. IPv6 first: Iliad refuses IPv4 on its IMS profile (nx809j,
-    /// 2026-11-02).
+    /// handle. Respects stock IPv4-only profiles (`pdp=0` -> IPv4 first) while
+    /// keeping IPv6 first for dual-stack/IPv6 profiles (Iliad refuses IPv4 on
+    /// its IMS profile, nx809j 2026-11-02).
     async fn start_bearer(
         &mut self,
         msg: &Message,
@@ -2082,13 +2245,20 @@ impl<'a> Ims<'a> {
         let _ = self.drop_lease(&token).await;
         let subscription = activation_subscription(msg);
         let used: Vec<u8> = self.bearers.iter().map(|b| b.mux).collect();
-        let mux = alloc_bearer_mux_for_sub(&used, subscription)
+        let mux = alloc_bearer_mux_for_sub_with_only(&used, subscription, ims_only_subscription())
             .ok_or_else(|| "no free IMS bearer mux ID".to_owned())?;
+        let discovered = match client(service::WDS, "WDS").await {
+            Ok(probe_wds) if data::bind_subscription(&probe_wds, subscription).await.is_ok() => {
+                discover_ims_profile(&probe_wds, subscription).await
+            }
+            _ => None,
+        };
+        let discovered_profile = discovered.map(|(idx, _)| idx);
+        let discovered_pdp = discovered.and_then(|(_, pdp)| pdp);
+        let families = bearer_family_order(discovered_pdp);
         let mut refused = Vec::new();
-        let mut profile_queried = false;
-        let mut discovered_profile = None;
         let mut saw_236 = false;
-        for family in [IPV6, IPV4] {
+        for family in families {
             let wds = wds_on(
                 self.endpoint,
                 mux,
@@ -2096,15 +2266,32 @@ impl<'a> Ims<'a> {
                 family,
             )
             .await?;
-            if !profile_queried {
-                discovered_profile = discover_ims_profile(&wds, subscription).await;
-                profile_queried = true;
-            }
             let (mut mode, start_msg) = initial_start_msg(discovered_profile, family);
             let mut reply = wds
                 .request(start_msg, START_TIMEOUT)
                 .await
                 .map_err(|e| e.to_string())?;
+            if let Some(prof) = discovered_profile
+                && family == IPV6
+                && ipv6_disabled_on_profile(&reply)
+            {
+                log(format!(
+                    "IMS bearer mux={mux} IPv6 profile {prof} reported internal 231; upgrading pdp_type -> 3 (IPv4v6) on demand"
+                ));
+                if wds
+                    .call(
+                        modify_profile_pdp_request(PROFILE_TYPE_3GPP, prof, PDP_TYPE_IPV4V6),
+                        TIMEOUT,
+                    )
+                    .await
+                    .is_ok()
+                {
+                    reply = wds
+                        .request(start_profile_msg(prof, IPV6), START_TIMEOUT)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+            }
             if let Some(prof) = discovered_profile
                 && (invalid_profile_id(&reply)
                     || (family == IPV6 && ipv6_disabled_on_profile(&reply)))
@@ -3025,5 +3212,49 @@ mod tests {
             summary.contains("pcscf4_list(0x23)=present([10.10.1.1,10.10.1.2])"),
             "{summary}"
         );
+    }
+
+    #[test]
+    fn encodes_get_ip_address_indication_and_family_order_and_only_sub() {
+        let ind4 = get_ip_address_indication(7, 0x17, Ipv4Addr::new(10, 99, 1, 2).into());
+        assert_eq!((ind4.kind, ind4.txn, ind4.id), (Kind::Indication, 7, DCM_GET_IP_ADDRESS));
+        assert_eq!(ind4.tlv(0x01), Some(&[0x17][..]));
+        assert_eq!(ind4.tlv(0x10).unwrap()[..4], 0u32.to_le_bytes());
+        assert_eq!(ind4.tlv(0x10).unwrap()[4..], *b"\x0910.99.1.2");
+
+        let ind6 = get_ip_address_indication(8, 0x15, "2001:db8::9".parse().unwrap());
+        assert_eq!(ind6.tlv(0x01), Some(&[0x15][..]));
+        assert_eq!(ind6.tlv(0x10).unwrap()[..4], 1u32.to_le_bytes());
+        assert_eq!(ind6.tlv(0x10).unwrap()[4..], *b"\x0b2001:db8::9");
+
+        // Stock IPv4-only profile tries IPv4 first; dual-stack/IPv6/unknown keeps IPv6 first.
+        assert_eq!(bearer_family_order(Some(PDP_TYPE_IPV4)), [IPV4, IPV6]);
+        assert_eq!(bearer_family_order(Some(PDP_TYPE_IPV4V6)), [IPV6, IPV4]);
+        assert_eq!(bearer_family_order(Some(2)), [IPV6, IPV4]);
+        assert_eq!(bearer_family_order(None), [IPV6, IPV4]);
+
+        // DMAIL_IMS_ONLY_SUB parsing and single-SIM mux parity.
+        assert_eq!(parse_ims_only_sub(None), None);
+        assert_eq!(parse_ims_only_sub(Some("")), None);
+        assert_eq!(parse_ims_only_sub(Some("1")), Some(data::SUBSCRIPTION_PRIMARY));
+        assert_eq!(parse_ims_only_sub(Some(" 2 ")), Some(data::SUBSCRIPTION_SECONDARY));
+        assert_eq!(parse_ims_only_sub(Some("3")), None);
+        assert_eq!(
+            alloc_bearer_mux_for_sub_with_only(&[], data::SUBSCRIPTION_SECONDARY, Some(2)),
+            Some(BEARER_MUX)
+        );
+        assert_eq!(
+            alloc_bearer_mux_for_sub_with_only(&[], data::SUBSCRIPTION_SECONDARY, None),
+            Some(SECONDARY_BEARER_MUX)
+        );
+
+        let preview = dcm_tlv_preview(
+            &Message::request(0x0025)
+                .with(0x01, [0x17])
+                .with(0x10, [0xaa; 20]),
+        );
+        assert!(preview.contains("0x01(1B)=17"), "{preview}");
+        assert!(preview.contains("0x10(20B)="), "{preview}");
+        assert!(preview.contains(".."), "{preview}");
     }
 }

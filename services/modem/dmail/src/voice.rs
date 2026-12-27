@@ -104,6 +104,95 @@ pub fn parse_status(msg: &Message) -> Vec<Call> {
     parse_calls(msg, 0x01, 0x10)
 }
 
+fn qmi_call_state_name(raw: u8) -> &'static str {
+    match raw {
+        1 => "ORIG",
+        2 => "INCOMING",
+        3 => "ACTIVE",
+        4 => "CC_IN_PROG",
+        5 => "ALERTING",
+        6 => "HOLD",
+        7 => "WAITING",
+        8 => "DISCONNECTING",
+        9 => "END",
+        10 => "SETUP",
+        11 => "PRE_ALERTING",
+        _ => "OTHER",
+    }
+}
+
+fn parse_u16_reason_list(raw: &[u8]) -> Vec<(u8, u16)> {
+    let Some((&count, rest)) = raw.split_first() else {
+        return Vec::new();
+    };
+    rest.chunks_exact(3)
+        .take(usize::from(count))
+        .map(|c| (c[0], u16::from_le_bytes([c[1], c[2]])))
+        .collect()
+}
+
+/// Compact non-PII diagnostic summary for `ALL_CALL_STATUS_IND` (`0x002E`):
+/// raw QMI state/type/direction/mode per call plus optional call-end (`0x14`),
+/// origination-failure (`0x2A`), and SIP error (`0x33`) TLVs. Never logs phone numbers.
+pub fn summarize_status_ind(msg: &Message) -> String {
+    let mut parts = Vec::new();
+    if let Some([count, records @ ..]) = msg.tlv(0x01) {
+        for r in records.chunks_exact(7).take(usize::from(*count)) {
+            parts.push(format!(
+                "id={} st={}({}) typ={} dir={} mode={}",
+                r[0],
+                r[1],
+                qmi_call_state_name(r[1]),
+                r[2],
+                r[3],
+                r[4],
+            ));
+        }
+    }
+    if let Some(raw) = msg.tlv(0x14) {
+        let items: Vec<String> = parse_u16_reason_list(raw)
+            .into_iter()
+            .map(|(cid, code)| format!("id={cid}:{code}({code:#x})"))
+            .collect();
+        if !items.is_empty() {
+            parts.push(format!("cer=[{}]", items.join(",")));
+        }
+    }
+    if let Some(raw) = msg.tlv(0x2a) {
+        let items: Vec<String> = parse_u16_reason_list(raw)
+            .into_iter()
+            .map(|(cid, code)| format!("id={cid}:{code}({code:#x})"))
+            .collect();
+        if !items.is_empty() {
+            parts.push(format!("orig_fail=[{}]", items.join(",")));
+        }
+    }
+    if let Some(raw) = msg.tlv(0x33) {
+        // Qualcomm SIP error TLV: count + (call_id: u8, sip_code: u16, str_len: u8, str...)
+        if let Some((&count, mut rest)) = raw.split_first() {
+            let mut sips = Vec::new();
+            for _ in 0..count {
+                if rest.len() < 4 {
+                    break;
+                }
+                let cid = rest[0];
+                let code = u16::from_le_bytes([rest[1], rest[2]]);
+                let slen = usize::from(rest[3]);
+                sips.push(format!("id={cid}:sip={code}"));
+                let step = 4 + slen;
+                if rest.len() < step {
+                    break;
+                }
+                rest = &rest[step..];
+            }
+            if !sips.is_empty() {
+                parts.push(format!("sip=[{}]", sips.join(",")));
+            }
+        }
+    }
+    parts.join(" ")
+}
+
 /// Call information records are 7 bytes: id, state, type, direction, mode,
 /// multipart, ALS. Numbers come as id, presentation, length, digits.
 fn parse_calls(msg: &Message, info: u8, numbers: u8) -> Vec<Call> {
@@ -296,5 +385,24 @@ mod tests {
         assert_eq!(p.tlv(0x01), Some(&[0u8][..]));
         assert_eq!(s.id, 0x44);
         assert_eq!(s.tlv(0x01), Some(&[1u8][..]));
+    }
+
+    #[test]
+    fn summarizes_status_ind_without_leaking_number() {
+        let mut numbers = vec![1, 1, 0, 11];
+        numbers.extend(b"13800138000");
+        let msg = indication(&[
+            (0x01, &[1, 1, 11, 2, 2, 4, 0, 0]),
+            (0x10, &numbers),
+            (0x14, &[1, 1, 0x50, 0x01]), // 336 = 0x150 QoS_FAILURE
+            (0x2a, &[1, 1, 0x36, 0x01]), // 310 = 0x136 NO_NETWORK_RESP
+            (0x33, &[1, 1, 0xe0, 0x01, 0]), // SIP 480
+        ]);
+        let s = summarize_status_ind(&msg);
+        assert!(s.contains("id=1 st=11(PRE_ALERTING) typ=2 dir=2 mode=4"), "{s}");
+        assert!(s.contains("cer=[id=1:336(0x150)]"), "{s}");
+        assert!(s.contains("orig_fail=[id=1:310(0x136)]"), "{s}");
+        assert!(s.contains("sip=[id=1:sip=480]"), "{s}");
+        assert!(!s.contains("13800138000"), "PII leaked in summary: {s}");
     }
 }
