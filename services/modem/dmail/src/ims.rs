@@ -1139,8 +1139,35 @@ struct Bearer {
     activation: Message,
 }
 
+const SECONDARY_BEARER_MUX: u8 = 5;
+
+#[cfg(test)]
 fn alloc_bearer_mux(used: &[u8]) -> Option<u8> {
     BEARER_MUX_POOL.iter().copied().find(|m| !used.contains(m))
+}
+
+/// Allocates a deterministic IMS bearer mux per SIM subscription so boot-time
+/// activation ordering never swaps primary (`mux=3, pdp_id=0x15`) and secondary
+/// (`mux=5, pdp_id=0x17`) channels.
+fn alloc_bearer_mux_for_sub(used: &[u8], subscription: u32) -> Option<u8> {
+    let preferred = if subscription == data::SUBSCRIPTION_SECONDARY {
+        SECONDARY_BEARER_MUX
+    } else {
+        BEARER_MUX
+    };
+    let reserved_for_other = if subscription == data::SUBSCRIPTION_SECONDARY {
+        BEARER_MUX
+    } else {
+        SECONDARY_BEARER_MUX
+    };
+    if !used.contains(&preferred) {
+        return Some(preferred);
+    }
+    BEARER_MUX_POOL
+        .iter()
+        .copied()
+        .find(|&m| m != reserved_for_other && !used.contains(&m))
+        .or_else(|| (!used.contains(&reserved_for_other)).then_some(reserved_for_other))
 }
 
 fn remove_by_token<T>(items: &mut Vec<T>, token: &[u8], token_of: impl Fn(&T) -> &[u8]) -> Option<T> {
@@ -2055,7 +2082,7 @@ impl<'a> Ims<'a> {
         let _ = self.drop_lease(&token).await;
         let subscription = activation_subscription(msg);
         let used: Vec<u8> = self.bearers.iter().map(|b| b.mux).collect();
-        let mux = alloc_bearer_mux(&used)
+        let mux = alloc_bearer_mux_for_sub(&used, subscription)
             .ok_or_else(|| "no free IMS bearer mux ID".to_owned())?;
         let mut refused = Vec::new();
         let mut profile_queried = false;
@@ -2542,6 +2569,35 @@ mod tests {
         // Re-allocating after removing 64000000 reuses mux 5 while 65000000 keeps mux 3.
         let used: Vec<u8> = items.iter().map(|(_, m)| *m).collect();
         assert_eq!(alloc_bearer_mux(&used), Some(5));
+
+        // Regardless of boot activation order, SIM 1 gets mux 3 (pdp_id 0x15)
+        // and SIM 2 gets mux 5 (pdp_id 0x17).
+        assert_eq!(
+            alloc_bearer_mux_for_sub(&[], data::SUBSCRIPTION_SECONDARY),
+            Some(5)
+        );
+        assert_eq!(
+            alloc_bearer_mux_for_sub(&[5], data::SUBSCRIPTION_PRIMARY),
+            Some(3)
+        );
+        assert_eq!(
+            alloc_bearer_mux_for_sub(&[], data::SUBSCRIPTION_PRIMARY),
+            Some(3)
+        );
+        assert_eq!(
+            alloc_bearer_mux_for_sub(&[3], data::SUBSCRIPTION_SECONDARY),
+            Some(5)
+        );
+        assert_eq!(
+            alloc_bearer_mux_for_sub(&[3], data::SUBSCRIPTION_PRIMARY),
+            Some(6)
+        );
+        assert_eq!(
+            alloc_bearer_mux_for_sub(&[5], data::SUBSCRIPTION_SECONDARY),
+            Some(6)
+        );
+        assert_eq!(dcm_pdp_id_for_mux(3), 0x15);
+        assert_eq!(dcm_pdp_id_for_mux(5), 0x17);
     }
 
     #[test]

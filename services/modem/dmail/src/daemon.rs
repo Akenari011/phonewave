@@ -159,6 +159,7 @@ enum Event {
     Wms2(Message),
     Voice(Message),
     Voice2(Message),
+    PrimaryVoiceFlush,
     Gnss(Message),
     Ims(ImsReport),
     ImsWakeTimeout,
@@ -486,6 +487,8 @@ impl Daemon<'_> {
             primary_net: SlotNet::default(),
             secondary: None,
             secondary_calls: Vec::new(),
+            pending_primary_voice: None,
+            _pending_primary_voice_task: None,
             recent_secondary_ended: Vec::new(),
             secondary_refresh_at: None,
             fivega_refresh_at: None,
@@ -576,6 +579,7 @@ impl Daemon<'_> {
                 Event::Wms2(msg) => life.on_wms_secondary(self, msg).await,
                 Event::Voice(msg) => life.on_voice(self, msg).await,
                 Event::Voice2(msg) => life.on_voice_secondary(self, msg).await,
+                Event::PrimaryVoiceFlush => life.flush_pending_primary_voice(self).await,
                 Event::Gnss(msg) => life.on_gnss(self, msg).await,
                 Event::Ims(rep) => life.on_ims_report(self, &mut props, rep).await,
                 Event::ImsWakeTimeout => life.hold_voice_preference().await,
@@ -710,25 +714,6 @@ where
     }
 }
 
-/// Binds a primary QMI client (`NAS`, `VOICE`, `WMS`) to subscription `0`
-/// (`PRIMARY`), matching `qcril_qmi_client` on multi-SIM Qualcomm modems so an
-/// unbound primary client does not receive secondary-SIM call or SMS
-/// broadcasts. Propagates `not_ready()` for `when_ready` retries while
-/// tolerating legacy single-SIM modems that lack `BIND_SUBSCRIPTION`.
-fn check_primary_bind(
-    step: &'static str,
-    res: Result<(), qmi::Error>,
-) -> Result<(), (&'static str, qmi::Error)> {
-    match res {
-        Ok(()) => Ok(()),
-        Err(e) if e.not_ready() => Err((step, e)),
-        Err(e) => {
-            log(format!("{step}: {e}"));
-            Ok(())
-        }
-    }
-}
-
 /// Puts the modem online (or low power when radio is disabled) and asks for
 /// the indications dmail follows. Every step is safe to repeat.
 async fn configure(m: &Modem, radio_enabled: bool) -> Result<(), (&'static str, qmi::Error)> {
@@ -744,18 +729,6 @@ async fn configure(m: &Modem, radio_enabled: bool) -> Result<(), (&'static str, 
             .await
             .map_err(|e| ("going low power", e))?;
     }
-    check_primary_bind(
-        "NAS bind primary",
-        network::bind_subscription(&m.nas, network::SUBSCRIPTION_PRIMARY).await,
-    )?;
-    check_primary_bind(
-        "VOICE bind primary",
-        voice::bind_subscription(&m.voice, voice::SUBSCRIPTION_PRIMARY).await,
-    )?;
-    check_primary_bind(
-        "WMS bind primary",
-        wms::bind_subscription(&m.wms, wms::SUBSCRIPTION_PRIMARY).await,
-    )?;
     // Until IMS registers: see DESIGN.md, Boot, step 4.
     let want = network::wanted_voice_preference(false);
     network::set_voice_preference(&m.nas, &want)
@@ -1058,13 +1031,23 @@ fn log_call_on_slot(d: &Daemon<'_>, t: &Tracked, slot: u8) {
 }
 
 const MIRROR_GUARD_WINDOW: Duration = Duration::from_secs(3);
+/// Brief hold for brand-new calls arriving on the unbound primary `VOICE`
+/// socket while DSDS secondary standby is active: secondary-SIM calls are
+/// broadcast to both sockets within a few milliseconds, so holding 80 ms lets
+/// `Event::Voice2` claim the call first without ever flashing a fake SIM 1
+/// banner or duplicate call-log entry.
+const PRIMARY_VOICE_DEBOUNCE: Duration = Duration::from_millis(80);
 
 /// Whether a call reported on the primary `VOICE` socket is a duplicate
 /// broadcast of a call owned by the explicitly-bound secondary `VOICE` socket.
+/// Matches by modem call ID and compatible number (tolerating the brief
+/// VoLTE `Dialing` -> `Incoming` direction flip during setup).
 fn is_mirrored_secondary_call(pri: &voice::Call, sec: &voice::Call) -> bool {
     pri.id == sec.id
-        && pri.incoming == sec.incoming
         && (pri.number == sec.number || pri.number.is_empty() || sec.number.is_empty())
+        && (pri.incoming == sec.incoming
+            || matches!(pri.state, voice::State::Dialing | voice::State::Incoming)
+                && matches!(sec.state, voice::State::Dialing | voice::State::Incoming))
 }
 
 fn filter_primary_mirrored_calls(
@@ -1089,6 +1072,42 @@ fn filter_primary_mirrored_calls(
             !live_mirror && !ended_mirror
         })
         .collect()
+}
+
+/// Whether a primary `ALL_CALL_STATUS_IND` should be held for
+/// `PRIMARY_VOICE_DEBOUNCE` so an immediately-following `Event::Voice2` can
+/// claim a secondary-SIM call before anything is published on D-Bus.
+fn should_debounce_primary_voice(
+    has_secondary: bool,
+    primary_calls: &[Tracked],
+    filtered: &[voice::Call],
+) -> bool {
+    has_secondary
+        && primary_calls.is_empty()
+        && filtered.iter().any(|c| c.state != voice::State::Ended)
+}
+
+fn strip_pending_primary_mirrors(
+    pending: &mut Option<Vec<voice::Call>>,
+    secondary_listed: &[voice::Call],
+) -> bool {
+    let active_sec: Vec<&voice::Call> = secondary_listed
+        .iter()
+        .filter(|c| c.state != voice::State::Ended)
+        .collect();
+    let Some(list) = pending.as_mut() else {
+        return false;
+    };
+    if active_sec.is_empty() {
+        return false;
+    }
+    let before = list.len();
+    list.retain(|pri| !active_sec.iter().any(|sec| is_mirrored_secondary_call(pri, sec)));
+    let removed = list.len() != before;
+    if list.is_empty() {
+        *pending = None;
+    }
+    removed
 }
 
 fn strip_tracked_primary_mirrors(
@@ -1568,6 +1587,10 @@ struct Life {
     /// Secondary standby subscription (DSDS), opened when a second SIM is present.
     secondary: Option<Secondary>,
     secondary_calls: Vec<Tracked>,
+    /// Brand-new calls from the unbound primary `VOICE` socket held for
+    /// `PRIMARY_VOICE_DEBOUNCE` so `Event::Voice2` can claim secondary calls first.
+    pending_primary_voice: Option<Vec<voice::Call>>,
+    _pending_primary_voice_task: Option<Task<()>>,
     /// Recently ended secondary calls kept briefly so trailing duplicate
     /// broadcasts on the primary `VOICE` socket never resurrect a phantom call.
     recent_secondary_ended: Vec<(Instant, voice::Call)>,
@@ -2610,7 +2633,8 @@ impl Life {
 
     async fn on_voice(&mut self, d: &Daemon<'_>, msg: Message) {
         if msg.id == voice::ALL_CALL_STATUS_IND {
-            self.update_calls(d, voice::parse_status(&msg)).await;
+            self.handle_primary_voice_listed(d, voice::parse_status(&msg))
+                .await;
         }
     }
 
@@ -2618,6 +2642,56 @@ impl Life {
         if msg.id == voice::ALL_CALL_STATUS_IND {
             self.update_calls_secondary(d, voice::parse_status(&msg)).await;
         }
+    }
+
+    async fn handle_primary_voice_listed(&mut self, d: &Daemon<'_>, listed: Vec<voice::Call>) {
+        let now_inst = Instant::now();
+        self.recent_secondary_ended
+            .retain(|(t, _)| now_inst.saturating_duration_since(*t) <= MIRROR_GUARD_WINDOW);
+        let filtered = filter_primary_mirrored_calls(
+            listed,
+            &self.secondary_calls,
+            &self.recent_secondary_ended,
+            now_inst,
+        );
+        if should_debounce_primary_voice(self.secondary.is_some(), &self.calls, &filtered) {
+            self.pending_primary_voice = Some(filtered);
+            if self._pending_primary_voice_task.is_none() {
+                let tx = self.events.clone();
+                self._pending_primary_voice_task = Some(d.ex.spawn(async move {
+                    Timer::after(PRIMARY_VOICE_DEBOUNCE).await;
+                    let _ = tx.try_send(Event::PrimaryVoiceFlush);
+                }));
+            }
+            return;
+        }
+        if self.pending_primary_voice.is_some()
+            && !filtered.iter().any(|c| c.state != voice::State::Ended)
+        {
+            self.pending_primary_voice = None;
+            self._pending_primary_voice_task = None;
+            return;
+        }
+        self.pending_primary_voice = None;
+        self._pending_primary_voice_task = None;
+        let sec_slot = self.secondary.as_ref().map_or(2, |s| s.slot);
+        update_calls_list(
+            d,
+            &mut self.calls,
+            filtered,
+            false,
+            self.primary_slot,
+            &self.secondary_calls,
+            sec_slot,
+        );
+    }
+
+    async fn flush_pending_primary_voice(&mut self, d: &Daemon<'_>) {
+        self._pending_primary_voice_task = None;
+        let Some(pending) = self.pending_primary_voice.take() else {
+            return;
+        };
+        self.update_calls(d, pending).await;
     }
 
     async fn update_calls(&mut self, d: &Daemon<'_>, listed: Vec<voice::Call>) {
@@ -2643,6 +2717,12 @@ impl Life {
     }
 
     async fn update_calls_secondary(&mut self, d: &Daemon<'_>, listed: Vec<voice::Call>) {
+        if strip_pending_primary_mirrors(&mut self.pending_primary_voice, &listed) {
+            if self.pending_primary_voice.is_none() {
+                self._pending_primary_voice_task = None;
+            }
+            log("suppressed mirrored secondary call before primary publish");
+        }
         if strip_tracked_primary_mirrors(&mut self.calls, &listed, now()) {
             log("dropped mirrored secondary call from primary voice list");
         }
@@ -2688,6 +2768,8 @@ impl Life {
     }
 
     async fn clear_all_calls(&mut self, d: &Daemon<'_>) {
+        self.pending_primary_voice = None;
+        self._pending_primary_voice_task = None;
         self.update_calls_secondary(d, Vec::new()).await;
         self.update_calls(d, Vec::new()).await;
     }
@@ -2698,6 +2780,8 @@ impl Life {
         new_primary_slot: u8,
         new_secondary_slot: Option<u8>,
     ) {
+        self.pending_primary_voice = None;
+        self._pending_primary_voice_task = None;
         let old_primary_slot = self.primary_slot;
         let old_secondary_slot = self.secondary.as_ref().map(|s| s.slot);
         let plan = reconcile_primary_slot_change(
@@ -4511,45 +4595,45 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_mirrored_secondary_calls_and_checks_primary_bind() {
-        // 1. Primary bind check: DEVICE_NOT_READY (0x0034) triggers retry,
-        //    INVALID_QMI_COMMAND (0x0047) on single-SIM modems is tolerated.
-        let not_ready_err = Message::request(0x44)
-            .with(0x02, [1, 0, 0x34, 0])
-            .result()
-            .unwrap_err();
-        assert!(check_primary_bind("VOICE bind primary", Err(not_ready_err)).is_err());
+    fn deduplicates_and_debounces_mirrored_secondary_calls() {
+        // 1. Brand-new primary voice event while DSDS secondary is active is debounced
+        //    so Event::Voice2 can claim a secondary call before anything hits D-Bus.
+        let pri_setup = vec![voice::Call {
+            id: 1,
+            state: voice::State::Dialing,
+            incoming: false,
+            number: String::new(),
+        }];
+        assert!(should_debounce_primary_voice(true, &[], &pri_setup));
+        assert!(!should_debounce_primary_voice(false, &[], &pri_setup));
 
-        let unsupported_err = Message::request(0x44)
-            .with(0x02, [1, 0, 0x47, 0])
-            .result()
-            .unwrap_err();
-        assert!(check_primary_bind("VOICE bind primary", Err(unsupported_err)).is_ok());
-        assert!(check_primary_bind("VOICE bind primary", Ok(())).is_ok());
+        let mut pending = Some(pri_setup);
+        let sec_setup = vec![voice::Call {
+            id: 1,
+            state: voice::State::Incoming,
+            incoming: true,
+            number: "+8613800138000".into(),
+        }];
+        // Even across the Dialing -> Incoming setup transition, Voice2 strips the pending mirror.
+        assert!(strip_pending_primary_mirrors(&mut pending, &sec_setup));
+        assert!(pending.is_none());
 
-        // 2. Event::Voice arrives slightly before Event::Voice2: primary mirror is
-        //    silently stripped without logging a SIM 1 call, leaving only (129, 2).
+        // 2. Fallback strip if Event::Voice had already been tracked before Event::Voice2.
         let mut primary_calls = vec![Tracked {
             call: voice::Call {
                 id: 1,
                 state: voice::State::Incoming,
                 incoming: true,
-                number: "13800138000".into(),
+                number: "+8613800138000".into(),
             },
             started: 1000,
             connected: 0,
             declined: false,
         }];
-        let sec_listed = vec![voice::Call {
-            id: 1,
-            state: voice::State::Incoming,
-            incoming: true,
-            number: "13800138000".into(),
-        }];
-        assert!(strip_tracked_primary_mirrors(&mut primary_calls, &sec_listed, 1001));
+        assert!(strip_tracked_primary_mirrors(&mut primary_calls, &sec_setup, 1001));
         assert!(primary_calls.is_empty());
 
-        let secondary_calls = vec![tracked_call(1, voice::State::Incoming, true, "13800138000")];
+        let secondary_calls = vec![tracked_call(1, voice::State::Incoming, true, "+8613800138000")];
         let (calls, slots) = build_calls_snapshot(&primary_calls, 1, &secondary_calls, 2);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, 129);
@@ -4557,7 +4641,7 @@ mod tests {
 
         // 3. Subsequent primary broadcasts while secondary call is live are filtered out.
         let t0 = Instant::now();
-        let filtered = filter_primary_mirrored_calls(sec_listed.clone(), &secondary_calls, &[], t0);
+        let filtered = filter_primary_mirrored_calls(sec_setup.clone(), &secondary_calls, &[], t0);
         assert!(filtered.is_empty());
 
         // 4. Trailing primary Ending broadcast right after secondary Ended is suppressed
@@ -4568,14 +4652,14 @@ mod tests {
                 id: 1,
                 state: voice::State::Ended,
                 incoming: true,
-                number: "13800138000".into(),
+                number: "+8613800138000".into(),
             },
         )];
         let trailing = vec![voice::Call {
             id: 1,
             state: voice::State::Ending,
             incoming: true,
-            number: "13800138000".into(),
+            number: "+8613800138000".into(),
         }];
         assert!(
             filter_primary_mirrored_calls(trailing.clone(), &[], &ended_sec, t0 + Duration::from_secs(1))
@@ -4598,7 +4682,7 @@ mod tests {
             connected: 1000,
             declined: false,
         }];
-        assert!(!strip_tracked_primary_mirrors(&mut distinct_pri, &sec_listed, 1001));
+        assert!(!strip_tracked_primary_mirrors(&mut distinct_pri, &sec_setup, 1001));
         assert_eq!(distinct_pri.len(), 1);
     }
 }

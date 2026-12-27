@@ -79,6 +79,7 @@ impl State {
             8 => State::Ending,
             9 => State::Ended,
             10 if incoming => State::Incoming,
+            _ if incoming => State::Incoming,
             _ => State::Dialing,
         }
     }
