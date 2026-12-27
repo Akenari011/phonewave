@@ -1788,7 +1788,7 @@ static int resident_serve(void)
 	while (!worker_stopping) {
 		resident_notify("WATCHDOG=1");
 #ifdef GF3626_QTEE
-		int poll_ms = (g.powered || g.session_open) ? 1000 : 10000;
+		int poll_ms = g.powered ? 1000 : 10000;
 #else
 		int poll_ms = 1000;
 #endif
@@ -1800,10 +1800,9 @@ static int resident_serve(void)
 			goto done;
 		if (!ready) {
 #ifdef GF3626_QTEE
-			if ((g.powered || g.session_open) &&
+			if (g.powered &&
 			    monotonic_ms() - idle_since >= idle_power_off_ms) {
 				gf_power_off(&g);
-				gf_close_session(&g);
 				resident_notify("STATUS=Idle; GF3626 sensor powered down");
 			}
 #endif
@@ -1851,17 +1850,8 @@ static int resident_serve(void)
 			continue;
 		}
 #ifdef GF3626_QTEE
-		if (!g.session_open) {
-			if (gf_open_session(&g) < 0) {
-				fprintf(stderr, "gf3626-worker: reopen TEE session failed\n");
-				fclose(records);
-				close(client);
-				g.ctrl_fd = -1;
-				idle_since = monotonic_ms();
-				continue;
-			}
-			resident_notify("STATUS=Active; GF3626 session awake");
-		}
+		if (!g.powered)
+			resident_notify("STATUS=Active; GF3626 sensor waking");
 #endif
 		g.records = records;
 		int op_rc = gf_operate(&g, op, id);
@@ -1873,25 +1863,16 @@ static int resident_serve(void)
 		g.ctrl_fd = -1;
 #ifdef GF3626_QTEE
 		idle_since = monotonic_ms();
+		if (op_rc && !g.initialized) {
+			fprintf(stderr, "gf3626-worker: wake re-init failed (rc=%d), restarting\n", op_rc);
+			g.broken = true;
+		}
 #endif
 
 		if (g.broken) {
-			fprintf(stderr, "gf3626-worker: TEE session broken, reopening\n");
+			fprintf(stderr, "gf3626-worker: TEE session broken, exiting for restart\n");
 			gf_power_off(&g);
-			gf_close_session(&g);
-#ifndef GF3626_QTEE
-			close(g.tee_fd);
-			g.tee_fd = -1;
-			g.broken = false;
-			g.tee_fd = open(GF_TEE_DEVICE, O_RDWR | O_CLOEXEC);
-			if (g.tee_fd < 0 || gf_open_session(&g) < 0 || gf_ensure_init(&g) < 0) {
-				fprintf(stderr, "gf3626-worker: reopen failed, exiting\n");
-				goto done;
-			}
-#else
-			g.broken = false;
-			resident_notify("STATUS=Idle; GF3626 session reset after error");
-#endif
+			goto done;
 		}
 	}
 	ret = 0;
