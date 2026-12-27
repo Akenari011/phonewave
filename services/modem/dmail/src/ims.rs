@@ -52,8 +52,11 @@ const BEARER_MUX_POOL: &[u8] = &[BEARER_MUX, 5, 6, 7, 8, 9, 10, 11, 12];
 const BEARER_APN: &str = "ims";
 const NO_PROFILE: u8 = 0xff;
 const PROFILE_TYPE_3GPP: u8 = 0;
-/// WDS's verbose end reason kind "internal" and its invalid profile id reason.
+const PDP_TYPE_IPV4: u8 = 0;
+const PDP_TYPE_IPV4V6: u8 = 3;
+/// WDS's verbose end reason kind "internal" and its profile/IPv6 reasons.
 const VERBOSE_INTERNAL: u16 = 2;
+const VERBOSE_IPV6_DISABLED: u16 = 231;
 const VERBOSE_INVALID_PROFILE_ID: u16 = 235;
 const VERBOSE_CALL_ALREADY_PRESENT: u16 = 236;
 
@@ -67,6 +70,7 @@ const CALL_EMBEDDED: u8 = 1;
 const TECHNOLOGY_LINK_LOCAL: u16 = 0x8888;
 
 const WDS_START_NETWORK: u16 = 0x20;
+const WDS_MODIFY_PROFILE_SETTINGS: u16 = 0x28;
 const WDS_GET_PROFILE_LIST: u16 = 0x2a;
 const WDS_GET_PROFILE_SETTINGS: u16 = 0x2b;
 const WDS_GET_CURRENT_SETTINGS: u16 = 0x2d;
@@ -807,6 +811,17 @@ fn profile_settings_request(profile_type: u8, profile_index: u8) -> Message {
     Message::request(WDS_GET_PROFILE_SETTINGS).with(0x01, [profile_type, profile_index])
 }
 
+/// WDS Modify Profile Settings (0x0028): update `pdp_type` (TLV 0x11) on an
+/// existing 3GPP profile (`0 = IPv4`, `3 = IPv4v6`). Secondary standby SIMs
+/// without an active carrier MBN often default `IMS` to `pdp=0` (IPv4-only),
+/// which makes WDS reject IPv6 IMS bearers with `internal 231` on IPv6-only
+/// IMS networks (e.g. China Mobile / Unicom / Telecom).
+fn modify_profile_pdp_request(profile_type: u8, profile_index: u8, pdp_type: u8) -> Message {
+    Message::request(WDS_MODIFY_PROFILE_SETTINGS)
+        .with(0x01, [profile_type, profile_index])
+        .with(0x11, [pdp_type])
+}
+
 /// Parse WDS Get Profile List (0x002A) response TLV 0x01:
 /// `count: u8`, followed by `count` variable-length records of
 /// `(profile_type: u8, profile_index: u8, name_len: u8, name: [u8; name_len])`.
@@ -855,8 +870,10 @@ fn parse_profile_settings(msg: &Message) -> WdsProfileSettings {
     WdsProfileSettings { apn, pdp_type }
 }
 
-/// Read-only WDS discovery of the first 3GPP profile whose APN equals `ims`
-/// (case-insensitive) on the bound subscription's WDS client.
+/// Discovers the first 3GPP profile whose APN equals `ims` (case-insensitive)
+/// on the bound subscription's WDS client, upgrading any IPv4-only (`pdp=0`)
+/// IMS profile to dual-stack `IPv4v6` (`pdp=3`) so IPv6 IMS bearers are not
+/// rejected with `internal 231` on IPv6-only carrier IMS networks.
 async fn discover_ims_profile(wds: &Client, subscription: u32) -> Option<u8> {
     let list_reply = match wds.call(profile_list_request(PROFILE_TYPE_3GPP), TIMEOUT).await {
         Ok(reply) => reply,
@@ -883,13 +900,41 @@ async fn discover_ims_profile(wds: &Client, subscription: u32) -> Option<u8> {
             .ok()
             .map(|reply| parse_profile_settings(&reply));
         let apn = settings.as_ref().and_then(|s| s.apn.as_deref());
-        let pdp = settings.as_ref().and_then(|s| s.pdp_type);
+        let mut pdp = settings.as_ref().and_then(|s| s.pdp_type);
+        let is_ims = apn.is_some_and(|a| a.eq_ignore_ascii_case(BEARER_APN));
+        if is_ims && pdp == Some(PDP_TYPE_IPV4) {
+            match wds
+                .call(
+                    modify_profile_pdp_request(
+                        PROFILE_TYPE_3GPP,
+                        entry.profile_index,
+                        PDP_TYPE_IPV4V6,
+                    ),
+                    TIMEOUT,
+                )
+                .await
+            {
+                Ok(_) => {
+                    log(format!(
+                        "WDS[sub={subscription}] upgraded IMS profile {} pdp_type 0 (IPv4) -> 3 (IPv4v6)",
+                        entry.profile_index
+                    ));
+                    pdp = Some(PDP_TYPE_IPV4V6);
+                }
+                Err(e) => {
+                    log(format!(
+                        "WDS[sub={subscription}] modify IMS profile {} pdp_type failed: {e}",
+                        entry.profile_index
+                    ));
+                }
+            }
+        }
         let apn_disp = apn.unwrap_or("-");
         match pdp {
             Some(p) => summary.push(format!("{}={apn_disp}(pdp={p})", entry.profile_index)),
             None => summary.push(format!("{}={apn_disp}", entry.profile_index)),
         }
-        if matched.is_none() && apn.is_some_and(|a| a.eq_ignore_ascii_case(BEARER_APN)) {
+        if matched.is_none() && is_ims {
             matched = Some(entry.profile_index);
         }
     }
@@ -904,12 +949,33 @@ async fn discover_ims_profile(wds: &Client, subscription: u32) -> Option<u8> {
     matched
 }
 
+/// Proactively upgrades any IPv4-only (`pdp=0`) 3GPP IMS profile on primary
+/// and secondary subscriptions at IMS startup so the modem's internal IMS
+/// stack sees IPv6 capability immediately without waiting for `DCM_ACTIVATE`.
+async fn precheck_dual_sim_ims_profiles() {
+    for sub in [data::SUBSCRIPTION_PRIMARY, data::SUBSCRIPTION_SECONDARY] {
+        let Ok(wds) = client(service::WDS, "WDS").await else {
+            continue;
+        };
+        if data::bind_subscription(&wds, sub).await.is_ok() {
+            let _ = discover_ims_profile(&wds, sub).await;
+        }
+    }
+}
+
 /// Whether a WDS Start reply is the explicit invalid profile id failure
 /// (verbose end reason type internal 2, reason 235): only then is the APN
 /// retry allowed.
 fn invalid_profile_id(reply: &Message) -> bool {
     reply.result().is_err()
         && data::end_reason(reply).verbose == Some((VERBOSE_INTERNAL, VERBOSE_INVALID_PROFILE_ID))
+}
+
+/// Whether a WDS Start reply failed because the selected profile has IPv6
+/// disabled (`pdp=0`, verbose internal 231).
+fn ipv6_disabled_on_profile(reply: &Message) -> bool {
+    reply.result().is_err()
+        && data::end_reason(reply).verbose == Some((VERBOSE_INTERNAL, VERBOSE_IPV6_DISABLED))
 }
 
 /// Whether a WDS Start reply is the explicit call-already-present failure
@@ -1403,6 +1469,7 @@ impl<'a> Ims<'a> {
         let mut attempt = Attempt::start_with_pause(*attempt_pause);
         let mut sec_attempt = Attempt::start_with_pause(*attempt_pause);
         let mut reconnect = ReconnectWatch::new(*reconnect_step);
+        precheck_dual_sim_ims_profiles().await;
         match self
             .imsa
             .call(Message::request(IMSA_GET_REGISTRATION_STATUS), TIMEOUT)
@@ -1436,9 +1503,8 @@ impl<'a> Ims<'a> {
                 }
                 Err(e) => {
                     log(format!(
-                        "IMSA[sim2] initial query unsupported ({e}); tracking secondary IMS via bearer"
+                        "IMSA[sim2] initial query unsupported ({e}); keeping IMSA[sim2] indications + bearer tracking"
                     ));
-                    self.imsa_sec = None;
                 }
             }
         }
@@ -1891,10 +1957,12 @@ impl<'a> Ims<'a> {
                 .await
                 .map_err(|e| e.to_string())?;
             if let Some(prof) = discovered_profile
-                && invalid_profile_id(&reply)
+                && (invalid_profile_id(&reply)
+                    || (family == IPV6 && ipv6_disabled_on_profile(&reply)))
             {
                 log(format!(
-                    "IMS bearer mux={mux} IPv{family} profile {prof} invalid (verbose internal 235), retrying with APN"
+                    "IMS bearer mux={mux} IPv{family} profile {prof} rejected ({}), retrying with APN",
+                    data::end_reason(&reply)
                 ));
                 mode = "apn".to_owned();
                 reply = wds
@@ -2670,5 +2738,20 @@ mod tests {
             "{}",
             bearer_settings_summary(&v6_msg)
         );
+    }
+
+    #[test]
+    fn modify_profile_pdp_and_ipv6_disabled_detection() {
+        let req = modify_profile_pdp_request(PROFILE_TYPE_3GPP, 2, PDP_TYPE_IPV4V6);
+        assert_eq!(req.id, WDS_MODIFY_PROFILE_SETTINGS);
+        assert_eq!(req.tlv(0x01), Some(&[0u8, 2u8][..]));
+        assert_eq!(req.tlv(0x11), Some(&[3u8][..]));
+
+        let mut v6_disabled = Message::request(WDS_START_NETWORK)
+            .with(0x02, [1, 0, 0x0e, 0])
+            .with(0x11, [2, 0, 231, 0]);
+        v6_disabled.kind = Kind::Response;
+        assert!(ipv6_disabled_on_profile(&v6_disabled));
+        assert!(!invalid_profile_id(&v6_disabled));
     }
 }
