@@ -1765,7 +1765,7 @@ impl Life {
         };
         if d.device.ims.is_none() {
             let want = network::wanted_voice_preference(false);
-            if let Err(e) = network::set_voice_preference(&nas, &want).await {
+            if let Err(e) = network::set_secondary_voice_preference(&nas, &want).await {
                 log(format!("DSDS: secondary voice preference: {e}"));
             }
         }
@@ -2421,14 +2421,19 @@ impl Life {
             return;
         }
         match network::voice_preference(&nas).await {
-            Ok(got) if got == want => {}
+            Ok(got)
+                if got.usage == want.usage
+                    && (want.voice.is_none() || got.voice == want.voice) =>
+            {
+                self.sec_voice_pref_sent = Some((now, want));
+            }
             Ok(got) => {
                 log(format!(
-                    "sim {slot} voice preference was {}; setting {}",
+                    "sim {slot} voice preference was {}; setting {} (preserving service domain)",
                     network::voice_preference_text(&got),
                     network::voice_preference_text(&want),
                 ));
-                match network::set_voice_preference(&nas, &want).await {
+                match network::set_secondary_voice_preference(&nas, &want).await {
                     Ok(()) => self.sec_voice_pref_sent = Some((Instant::now(), want)),
                     Err(e) => log(format!("sim {slot} voice preference: {e}")),
                 }

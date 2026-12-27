@@ -697,10 +697,48 @@ pub fn voice_preference_request(preference: &VoicePreference) -> Message {
     msg
 }
 
+/// Request updating only usage (voice/data centric) and voice domain without
+/// forcing `TLV 0x18` (`service_domain = PS_ONLY`), for secondary DSDS standby
+/// subscriptions where Qualcomm NAS rejects `PS_ONLY` with `QMI_ERR_INTERNAL` (0x0003).
+pub fn voice_preference_usage_only_request(
+    preference: &VoicePreference,
+    include_voice_domain: bool,
+) -> Message {
+    let mut msg = Message::request(SET_SELECTION_PREFERENCE).with(0x17, [UNTIL_POWER_CYCLE]);
+    if let Some(usage) = preference.usage {
+        msg = msg.with(0x21, usage.to_le_bytes());
+    }
+    if include_voice_domain
+        && let Some(voice) = preference.voice
+    {
+        msg = msg.with(0x23, voice.to_le_bytes());
+    }
+    msg
+}
+
 /// Sets usage, voice domain and service domain preference until the modem
 /// restarts.
 pub async fn set_voice_preference(nas: &Client, preference: &VoicePreference) -> Result<(), Error> {
     nas.call(voice_preference_request(preference), TIMEOUT)
+        .await
+        .map(drop)
+}
+
+/// Sets usage and voice domain preference on the secondary DSDS subscription,
+/// falling back from full preference -> usage+voice -> usage-only when the
+/// modem rejects `PS_ONLY` service domain on the non-DDS standby stack.
+pub async fn set_secondary_voice_preference(
+    nas: &Client,
+    preference: &VoicePreference,
+) -> Result<(), Error> {
+    if nas
+        .call(voice_preference_usage_only_request(preference, true), TIMEOUT)
+        .await
+        .is_ok()
+    {
+        return Ok(());
+    }
+    nas.call(voice_preference_usage_only_request(preference, false), TIMEOUT)
         .await
         .map(drop)
 }

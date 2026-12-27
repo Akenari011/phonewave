@@ -1195,7 +1195,8 @@ struct Ims<'a> {
     imsa_sec: Option<Client>,
     nas: Client,
     _qos: Client,
-    _link_local: Client,
+    link_local: Client,
+    link_local_handle: u32,
     _link: Link,
     index: u32,
     udp: Async<UdpSocket>,
@@ -1268,7 +1269,7 @@ impl<'a> Ims<'a> {
             .with(0x19, [IPV6])
             .with(0x34, TECHNOLOGY_LINK_LOCAL.to_le_bytes())
             .with(0x35, [CALL_EMBEDDED]);
-        start(&link_local, msg)
+        let link_local_handle = start(&link_local, msg)
             .await
             .map_err(qmi("link-local session"))?;
 
@@ -1288,7 +1289,8 @@ impl<'a> Ims<'a> {
             imsa_sec,
             nas,
             _qos: qos,
-            _link_local: link_local,
+            link_local,
+            link_local_handle,
             _link: link,
             index,
             udp,
@@ -1386,6 +1388,7 @@ impl<'a> Ims<'a> {
             .serve_loop(wake, report, attempt_pause, reconnect_step)
             .await;
         self.stop_all_bearers().await;
+        let _ = data::stop(&self.link_local, self.link_local_handle).await;
         result
     }
 
@@ -1436,7 +1439,12 @@ impl<'a> Ims<'a> {
                         report(Report::Secondary(r));
                     }
                 }
-                Err(e) => log(format!("IMSA[sim2] initial status query failed: {e}")),
+                Err(e) => {
+                    log(format!(
+                        "IMSA[sim2] initial query unsupported ({e}); tracking secondary IMS via bearer"
+                    ));
+                    self.imsa_sec = None;
+                }
             }
         }
         let result = 'serve: loop {
