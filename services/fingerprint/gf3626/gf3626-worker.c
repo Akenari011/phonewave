@@ -398,11 +398,13 @@ static int gf_open_session(struct gf_ctx *g)
 		return -EIO;
 	}
 	g->app = ld[2].object;
+	g->session_open = true;
 	return 0;
 }
 
 static void gf_close_session(struct gf_ctx *g)
 {
+	g->session_open = false;
 	if (g->app) {
 		/* QSEEComCompatApp op 2 unloads the application; best effort. */
 		qcomtee_result_t res = UINT32_MAX;
@@ -1778,17 +1780,35 @@ static int resident_serve(void)
 	fprintf(stderr, "GF3626 resident session ready after %lld ms\n",
 		(long long)(monotonic_ms() - t0));
 	resident_notify("READY=1\nSTATUS=Holding the GF3626 session; sensor asleep between requests");
+#ifdef GF3626_QTEE
+	int64_t idle_since = monotonic_ms();
+	const int64_t idle_power_off_ms = 3000;
+#endif
 
 	while (!worker_stopping) {
 		resident_notify("WATCHDOG=1");
+#ifdef GF3626_QTEE
+		int poll_ms = (g.powered || g.session_open) ? 1000 : 10000;
+#else
+		int poll_ms = 1000;
+#endif
 		struct pollfd p = { .fd = listener, .events = POLLIN };
-		int ready = poll(&p, 1, 1000);
+		int ready = poll(&p, 1, poll_ms);
 		if (ready < 0 && errno == EINTR)
 			continue;
 		if (ready < 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL)))
 			goto done;
-		if (!ready)
+		if (!ready) {
+#ifdef GF3626_QTEE
+			if ((g.powered || g.session_open) &&
+			    monotonic_ms() - idle_since >= idle_power_off_ms) {
+				gf_power_off(&g);
+				gf_close_session(&g);
+				resident_notify("STATUS=Idle; GF3626 sensor powered down");
+			}
+#endif
 			continue;
+		}
 
 		int client = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
 		if (client < 0) {
@@ -1830,6 +1850,19 @@ static int resident_serve(void)
 			g.ctrl_fd = -1;
 			continue;
 		}
+#ifdef GF3626_QTEE
+		if (!g.session_open) {
+			if (gf_open_session(&g) < 0) {
+				fprintf(stderr, "gf3626-worker: reopen TEE session failed\n");
+				fclose(records);
+				close(client);
+				g.ctrl_fd = -1;
+				idle_since = monotonic_ms();
+				continue;
+			}
+			resident_notify("STATUS=Active; GF3626 session awake");
+		}
+#endif
 		g.records = records;
 		int op_rc = gf_operate(&g, op, id);
 		if (op_rc && !strcmp(op, "enroll"))
@@ -1838,6 +1871,9 @@ static int resident_serve(void)
 		g.records = NULL;
 		close(client);
 		g.ctrl_fd = -1;
+#ifdef GF3626_QTEE
+		idle_since = monotonic_ms();
+#endif
 
 		if (g.broken) {
 			fprintf(stderr, "gf3626-worker: TEE session broken, reopening\n");
@@ -1849,13 +1885,13 @@ static int resident_serve(void)
 			g.broken = false;
 			g.tee_fd = open(GF_TEE_DEVICE, O_RDWR | O_CLOEXEC);
 			if (g.tee_fd < 0 || gf_open_session(&g) < 0 || gf_ensure_init(&g) < 0) {
-#else
-			g.broken = false;
-			if (gf_open_session(&g) < 0 || gf_ensure_init(&g) < 0) {
-#endif
 				fprintf(stderr, "gf3626-worker: reopen failed, exiting\n");
 				goto done;
 			}
+#else
+			g.broken = false;
+			resident_notify("STATUS=Idle; GF3626 session reset after error");
+#endif
 		}
 	}
 	ret = 0;
