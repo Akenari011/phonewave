@@ -24,8 +24,10 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// After a failed run.
 const RESTART: Duration = Duration::from_secs(60);
-/// How long an attempt to register gets before pausing and reopening.
-const ATTEMPT: Duration = Duration::from_secs(180);
+/// How long an attempt to register gets. From a fresh start the modem asks
+/// for the bearer at once; after a refused bearer or a dmail restart it waited
+/// 2, 3, then 5 minutes, longer each time (DESIGN.md, VoLTE).
+const ATTEMPT: Duration = Duration::from_secs(600);
 /// Between attempts, doubling up to the last.
 const FIRST_PAUSE: Duration = Duration::from_secs(30);
 const LAST_PAUSE: Duration = Duration::from_secs(180);
@@ -36,9 +38,6 @@ const RECONNECT_BACKOFF: [Duration; 3] = [
     Duration::from_secs(60),
     Duration::from_secs(180),
 ];
-/// Minimum session age before an external network-reattach wake forces an
-/// immediate IMS session rebuild while idle.
-const WAKE_REBUILD_MIN_AGE: Duration = Duration::from_secs(5);
 /// Brief pause after tearing down an IMS session before calling `Ims::open()`.
 const REBUILD_SETTLE: Duration = Duration::from_secs(2);
 /// Reject causes that stop packet service: 3GPP TS 24.301, 7, 8 and 14.
@@ -1399,15 +1398,11 @@ impl<'a> Ims<'a> {
         attempt_pause: &mut Duration,
         reconnect_step: &mut usize,
     ) -> Result<ServeOutcome, String> {
-        let opened_at = Instant::now();
         let mut dcm_buf = vec![0u8; 65536];
         let mut udp_buf = vec![0u8; 4096];
         let mut attempt = Attempt::start_with_pause(*attempt_pause);
         let mut sec_attempt = Attempt::start_with_pause(*attempt_pause);
         let mut reconnect = ReconnectWatch::new(*reconnect_step);
-        if *reconnect_step > 0 {
-            reconnect.mark_active();
-        }
         match self
             .imsa
             .call(Message::request(IMSA_GET_REGISTRATION_STATUS), TIMEOUT)
@@ -1566,12 +1561,6 @@ impl<'a> Ims<'a> {
                         if let Err(e) = self.send_properties().await {
                             break Err(e);
                         }
-                        reconnect.mark_active();
-                        reconnect.arm_if_idle(
-                            attempt.registered,
-                            self.bearers.is_empty(),
-                            Instant::now(),
-                        );
                     } else {
                         log(format!("handshake UDP kind={kind:?} ({n} bytes)"));
                     }
@@ -1656,11 +1645,7 @@ impl<'a> Ims<'a> {
                     }
                 }
                 Turn::Wake => {
-                    let idle_paused = attempt.retry_at.is_some();
-                    let idle_stale = !attempt.registered
-                        && self.bearers.is_empty()
-                        && opened_at.elapsed() >= WAKE_REBUILD_MIN_AGE;
-                    if idle_paused || idle_stale {
+                    if attempt.retry_at.is_some() {
                         attempt.pause = FIRST_PAUSE;
                         break Ok(ServeOutcome::Reconnect("network reattached".to_owned()));
                     }
@@ -1674,12 +1659,6 @@ impl<'a> Ims<'a> {
                             if let Err(e) = self.send_properties().await {
                                 break Err(e);
                             }
-                            reconnect.mark_active();
-                            reconnect.arm_if_idle(
-                                attempt.registered,
-                                self.bearers.is_empty(),
-                                now,
-                            );
                         }
                     }
                     if let Some(action) = attempt.timer_action(now) {

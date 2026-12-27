@@ -71,11 +71,11 @@ const VOICE_PREF_DEBOUNCE: Duration = Duration::from_secs(2);
 const SECONDARY_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
 const FIVEGA_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
 const FIVEGA_HOLD_WINDOW: Duration = Duration::from_secs(25);
-/// Hold VOICE_CENTRIC briefly whenever an IMS registration attempt starts,
-/// reopens, or reattaches so a Qualcomm modem sitting in DATA_CENTRIC wakes its
-/// IMS stack and sends DCM_ACTIVATE; fall back to DATA_CENTRIC once the wake
-/// window expires if neither IMSA registration nor an `ims` bearer is active.
-const IMS_VOICE_WAKE_WINDOW: Duration = Duration::from_secs(75);
+/// Hold VOICE_CENTRIC across the full 10-minute IMS registration attempt
+/// (matching `ims::ATTEMPT` and DESIGN.md, VoLTE: after a dmail restart or a
+/// refused bearer the modem waits 2, 3, then 5 minutes before sending
+/// `DCM_ACTIVATE`, and only does so while kept `VOICE_CENTRIC`).
+const IMS_VOICE_WAKE_WINDOW: Duration = Duration::from_secs(600);
 
 #[cfg(test)]
 fn voice_preference_for_ims(ims: Registration) -> network::VoicePreference {
