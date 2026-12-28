@@ -3,7 +3,7 @@
 //! Snapdragon Sensor Core on a Qualcomm phone, or USF on the Pixel 6's AoC
 //! where the boot image's tail describes its registry.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
@@ -47,6 +47,12 @@ enum Source {
     /// whose core has no ambient_light or wise_rgb: values[0] carries the
     /// illuminance in lux.
     Color,
+    /// Raw ambient light channels (Xiaomi TCS3720 fallback when processed
+    /// ambient_light reports zeros).
+    AmbientLightRaw,
+    /// Rear TCS3720 cover-screen sensor discovered dynamically by attributes;
+    /// data_type is empty so follow() skips direct lookup.
+    BackLightStrm,
     Proximity,
     // USF only, for now.
     Pressure,
@@ -57,7 +63,7 @@ enum Source {
 }
 
 impl Source {
-    const ALL: [Source; 15] = [
+    const ALL: [Source; 17] = [
         Source::Accel,
         Source::Gyro,
         Source::GyroCal,
@@ -67,6 +73,8 @@ impl Source {
         Source::Light,
         Source::WiseRgb,
         Source::Color,
+        Source::AmbientLightRaw,
+        Source::BackLightStrm,
         Source::Proximity,
         Source::Pressure,
         Source::StepCounter,
@@ -98,6 +106,8 @@ impl Source {
             Source::Light => "ambient_light",
             Source::WiseRgb => "wise_rgb",
             Source::Color => "color",
+            Source::AmbientLightRaw => "ambient_light_raw",
+            Source::BackLightStrm => "",
             Source::Proximity => "proximity",
             Source::Pressure => "pressure",
             Source::StepCounter => "step_count",
@@ -116,7 +126,9 @@ impl Source {
             Source::GyroCal | Source::Mag | Source::MagCal => return None,
             Source::RotationVector => usf::kind::ROTATION_VECTOR,
             Source::Light => usf::kind::LIGHT,
-            Source::WiseRgb | Source::Color => return None,
+            Source::WiseRgb | Source::Color | Source::AmbientLightRaw | Source::BackLightStrm => {
+                return None;
+            }
             Source::Proximity => usf::kind::PROXIMITY,
             Source::Pressure => usf::kind::PRESSURE,
             Source::StepCounter => usf::kind::STEP_COUNTER,
@@ -159,7 +171,13 @@ fn sources(kind: Kind) -> &'static [Source] {
         Kind::Orientation | Kind::Accel => &[Source::Accel],
         Kind::Gyro => &[Source::Gyro, Source::GyroCal],
         Kind::Compass => &[Source::RotationVector],
-        Kind::Light => &[Source::Light, Source::WiseRgb, Source::Color],
+        Kind::Light => &[
+            Source::Light,
+            Source::WiseRgb,
+            Source::Color,
+            Source::AmbientLightRaw,
+            Source::BackLightStrm,
+        ],
         Kind::Proximity => &[Source::Proximity],
         Kind::Pressure => &[Source::Pressure],
         Kind::Steps => &[Source::StepCounter],
@@ -173,6 +191,51 @@ fn sources(kind: Kind) -> &'static [Source] {
 /// 566 in a room, 2464 under a torch on a OnePlus 15. The first value is
 /// the colour temperature, then come the raw and scaled channels.
 const WISE_RGB_LUX: usize = 9;
+
+/// The Xiaomi MIX Flip 2 inner screen's under-display ambient light sensor
+/// sees the OLED panel's own light. Scale the subtracted leakage with the live
+/// quadratic luminance ratio `(brightness / max_brightness)^2`, calibrated
+/// against dark-room captures (`br=8688/16383` -> ~18.5 lux leakage):
+///   - ~2.6 lux at minimum backlight (avoids deadlocking dim desks at min)
+///   - ~19.4 lux at 53% slider (`br=8688`, cancels measured dark-room leakage)
+///   - ~64.0 lux at full brightness (matches stock 60 lux floor)
+const FRONT_OLED_LEAKAGE_MIN_LUX: f32 = 2.0;
+const FRONT_OLED_LEAKAGE_SPAN_LUX: f32 = 62.0;
+const FRONT_OLED_LEAKAGE_FALLBACK_LUX: f32 = 10.0;
+#[cfg(not(test))]
+const INNER_BACKLIGHT_DIR: &str = "/sys/class/backlight/ae94000.dsi.0";
+
+fn front_oled_leakage_lux(backlight_ratio: Option<f32>) -> f32 {
+    match backlight_ratio {
+        Some(r) if r.is_finite() => {
+            let clamped = r.clamp(0.0, 1.0);
+            FRONT_OLED_LEAKAGE_MIN_LUX + FRONT_OLED_LEAKAGE_SPAN_LUX * clamped * clamped
+        }
+        _ => FRONT_OLED_LEAKAGE_FALLBACK_LUX,
+    }
+}
+
+fn parse_backlight_ratio(brightness_raw: &str, max_raw: &str) -> Option<f32> {
+    let val: f32 = brightness_raw.trim().parse().ok()?;
+    let max: f32 = max_raw.trim().parse().ok()?;
+    if !val.is_finite() || !max.is_finite() || max <= 0.0 {
+        return None;
+    }
+    Some((val / max).clamp(0.0, 1.0))
+}
+
+#[cfg(not(test))]
+fn read_inner_backlight_ratio() -> Option<f32> {
+    let dir = std::path::Path::new(INNER_BACKLIGHT_DIR);
+    let brightness = std::fs::read_to_string(dir.join("brightness")).ok()?;
+    let max = std::fs::read_to_string(dir.join("max_brightness")).ok()?;
+    parse_backlight_ratio(&brightness, &max)
+}
+
+#[cfg(test)]
+fn read_inner_backlight_ratio() -> Option<f32> {
+    None
+}
 
 const NS: u64 = 1_000_000_000;
 /// The heading is published at most 20 times a second, from a rotation
@@ -337,6 +400,22 @@ struct State {
     /// Claims that started the orientation, answered with its first
     /// reading.
     first_reading: Vec<async_channel::Sender<()>>,
+    /// Smoothing and debounce for Xiaomi TCS3720 raw light readings.
+    raw_light: RawLightFilter,
+    /// Latest valid lux from the cover screen's back light sensor.
+    last_back_lux: Option<f32>,
+    /// Latest valid lux from the inner screen's under-display sensor before
+    /// OLED leakage subtraction.
+    last_front_lux: Option<f32>,
+    /// Candidate UIDs still to probe for the rear TCS3720 sensor.
+    back_light_scan: VecDeque<Uid>,
+    /// The single candidate with an attributes request in flight.
+    back_light_scanning: Option<Uid>,
+    back_light_requested: bool,
+    /// Last clamshell state observed by dual-ALS fusion.
+    last_lid_closed: bool,
+    /// When the unfolded rear sensor first waited for a front sample, in ns.
+    front_wait_since: Option<u64>,
 }
 
 /// How long one wait for the sensor hub lasts before it is logged again.
@@ -658,7 +737,10 @@ impl Daemon {
 
     /// Runs on one core until it goes away (an error) or steinerd stops.
     async fn follow(&mut self, core: &Core, state: &mut State) -> Result<(), String> {
-        for source in Source::ALL.into_iter().filter(|s| s.ssc()) {
+        for source in Source::ALL
+            .into_iter()
+            .filter(|s| s.ssc() && !s.data_type().is_empty())
+        {
             core.request_suids(source.data_type(), true)
                 .await
                 .map_err(|e| format!("looking up {}: {e}", source.data_type()))?;
@@ -767,10 +849,26 @@ impl State {
                 None
             }
             Command::LidClosed(closed) => {
-                self.lid_closed = closed;
+                self.set_lid_closed(closed);
                 None
             }
         }
+    }
+
+    /// Updates lid state and performs a full dual-ALS reset whenever the
+    /// clamshell opens or closes so stale readings from the previous screen
+    /// never bleed into the newly active one (while keeping the >250 lux
+    /// two-frame confirmation active). Repeated identical states are no-ops.
+    fn set_lid_closed(&mut self, closed: bool) {
+        if self.lid_closed == closed && self.last_lid_closed == closed {
+            return;
+        }
+        self.lid_closed = closed;
+        self.last_lid_closed = closed;
+        self.raw_light.reset();
+        self.last_front_lux = None;
+        self.last_back_lux = None;
+        self.front_wait_since = None;
     }
 
     /// Feeds one accelerometer reading, in the screen's frame, to the
@@ -798,6 +896,14 @@ impl State {
         // No reading comes before it is back.
         self.replies.append(&mut self.first_reading);
         self.sensors.clear();
+        self.back_light_scan.clear();
+        self.back_light_scanning = None;
+        self.back_light_requested = false;
+        self.raw_light.reset();
+        self.last_back_lux = None;
+        self.last_front_lux = None;
+        self.front_wait_since = None;
+        self.last_lid_closed = self.lid_closed;
         self.step_count = None;
         self.fusion = None;
         self.fusion_at = None;
@@ -854,14 +960,16 @@ impl State {
                 .is_some_and(|s| s.looked_up && !s.available);
             let stand_in = (source == Source::WiseRgb && !light_missing)
                 || (source == Source::Color && !(light_missing && wise_rgb_missing));
+            let blocked = self.light_blocked(source);
             let sensor = self.sensors.entry(source).or_default();
             if !sensor.known() {
                 continue;
             }
-            let want = !self.suspended && claimed && !stand_in && sensor.ready();
+            let want = !self.suspended && claimed && !stand_in && !blocked && sensor.ready();
             if want == sensor.on {
                 continue;
             }
+            let was_on = sensor.on;
             let done = match (hub, sensor.uid, sensor.usf.as_mut()) {
                 (Hubs::Ssc(core), Some(uid), _) => if want {
                     core.enable(uid, sensor.rate()).await
@@ -894,11 +1002,36 @@ impl State {
                     sensor.on = false;
                 }
             }
+            let now_on = sensor.on;
             // Nothing reads a stopped sensor: the next claim starts without
             // the last one's reading.
             match source {
-                Source::Proximity if !sensor.on => self.props.near = false,
-                Source::Light if !sensor.on => self.props.light = -1.0,
+                Source::Proximity if !now_on => self.props.near = false,
+                Source::BackLightStrm if !now_on && was_on => {
+                    self.last_back_lux = None;
+                    self.front_wait_since = None;
+                    if !self
+                        .sensors
+                        .get(&Source::AmbientLightRaw)
+                        .is_some_and(|s| s.on)
+                    {
+                        self.props.light = -1.0;
+                        self.raw_light.reset();
+                    }
+                }
+                Source::AmbientLightRaw if !now_on && was_on => {
+                    self.last_front_lux = None;
+                    self.front_wait_since = None;
+                    if !self
+                        .sensors
+                        .get(&Source::BackLightStrm)
+                        .is_some_and(|s| s.on)
+                    {
+                        self.props.light = -1.0;
+                        self.raw_light.reset();
+                    }
+                }
+                Source::Light if !now_on && was_on => self.props.light = -1.0,
                 _ => {}
             }
         }
@@ -1026,6 +1159,27 @@ impl State {
 
     async fn event(&mut self, core: &Core, e: &Event) {
         if let Some((data_type, uids)) = ssc::suid_answer(e) {
+            if data_type.is_empty() {
+                if self.back_light_requested
+                    && !self
+                        .sensors
+                        .get(&Source::BackLightStrm)
+                        .is_some_and(|s| s.uid.is_some())
+                {
+                    for uid in uids {
+                        if !self.sensors.values().any(|s| s.uid == Some(uid))
+                            && self.back_light_scanning != Some(uid)
+                            && !self.back_light_scan.contains(&uid)
+                        {
+                            self.back_light_scan.push_back(uid);
+                        }
+                    }
+                    if self.back_light_scanning.is_none() {
+                        self.scan_next_back_light(core).await;
+                    }
+                }
+                return;
+            }
             let Some(source) = Source::ALL
                 .into_iter()
                 .find(|s| s.ssc() && s.data_type() == data_type)
@@ -1047,6 +1201,36 @@ impl State {
                 && let Err(e) = core.request_attributes(uid).await
             {
                 eprintln!("steinerd: {data_type} attributes: {e}");
+            }
+            return;
+        }
+        if e.msg_id == msg::ATTRIBUTES && self.back_light_scanning == Some(e.uid) {
+            self.back_light_scanning = None;
+            let attrs = Attributes::decode(&e.payload);
+            if is_back_light_strm(&attrs) {
+                eprintln!(
+                    "steinerd: back light: {} {}",
+                    attrs.str(attr::VENDOR).unwrap_or("?"),
+                    attrs.str(attr::NAME).unwrap_or("?"),
+                );
+                self.sensors.insert(
+                    Source::BackLightStrm,
+                    Sensor {
+                        uid: Some(e.uid),
+                        available: attrs.bool(attr::AVAILABLE) != Some(false),
+                        looked_up: true,
+                        attrs: Some(attrs),
+                        ..Sensor::default()
+                    },
+                );
+                self.back_light_scan.clear();
+                self.raw_light.reset();
+                self.last_front_lux = None;
+                self.last_back_lux = None;
+                self.front_wait_since = None;
+                self.refresh_has();
+            } else {
+                self.scan_next_back_light(core).await;
             }
             return;
         }
@@ -1072,8 +1256,17 @@ impl State {
                     attrs.str(attr::NAME).unwrap_or("?"),
                 );
                 sensor.available = attrs.bool(attr::AVAILABLE) != Some(false);
+                let probe_back = source == Source::Light
+                    && !self.back_light_requested
+                    && is_xiaomi_tcs3720(&attrs);
                 sensor.attrs = Some(attrs);
                 self.refresh_has();
+                if probe_back {
+                    self.back_light_requested = true;
+                    if let Err(e) = core.request_suids_all("", false).await {
+                        eprintln!("steinerd: looking up all light sensors: {e}");
+                    }
+                }
                 return;
             }
             (Source::Accel, msg::MEASUREMENT) => match floats()[..] {
@@ -1124,6 +1317,32 @@ impl State {
                 Some(&lux) => Reading::Lux(lux),
                 None => return,
             },
+            (Source::AmbientLightRaw, msg::MEASUREMENT) => {
+                let values = floats();
+                let Some(front_lux) = front_light_lux(&values) else {
+                    return;
+                };
+                self.last_front_lux = Some(front_lux);
+                self.front_wait_since = None;
+                let Some(lux) =
+                    self.feed_fused_light(Source::AmbientLightRaw, ssc_ns(e.timestamp))
+                else {
+                    return;
+                };
+                Reading::Lux(lux)
+            }
+            (Source::BackLightStrm, msg::MEASUREMENT) => {
+                let values = floats();
+                let Some(back_lux) = back_light_lux(&values) else {
+                    return;
+                };
+                self.last_back_lux = Some(back_lux);
+                let Some(lux) = self.feed_fused_light(Source::BackLightStrm, ssc_ns(e.timestamp))
+                else {
+                    return;
+                };
+                Reading::Lux(lux)
+            }
             (Source::Proximity, msg::PROXIMITY_EVENT) => {
                 match pb::field(&e.payload, 1).and_then(Value::as_u64) {
                     Some(near) => Reading::Near(near != 0),
@@ -1290,14 +1509,130 @@ impl State {
         }
     }
 
+    /// Fuses the inner screen's under-display light sensor and the cover
+    /// screen's rear light sensor using the current clamshell lid state from
+    /// logind. Only applies the MIX Flip 2 OLED leakage model and stock curve
+    /// when Xiaomi's `Back Ambient Light Strm` dual-ALS sensor is present.
+    fn feed_fused_light(&mut self, source: Source, ns: u64) -> Option<f32> {
+        self.feed_fused_light_with_lid(source, self.lid_closed, ns)
+    }
+
+    fn feed_fused_light_with_lid(
+        &mut self,
+        source: Source,
+        lid_closed: bool,
+        ns: u64,
+    ) -> Option<f32> {
+        const FRONT_STARTUP_GRACE_NS: u64 = 2_000_000_000;
+
+        self.set_lid_closed(lid_closed);
+
+        let dual_als = self.has_back_light();
+        if !dual_als {
+            if source != Source::AmbientLightRaw {
+                return None;
+            }
+            return self.raw_light.feed_lux(self.last_front_lux?, ns);
+        }
+
+        let front_active = self
+            .sensors
+            .get(&Source::AmbientLightRaw)
+            .is_some_and(|s| s.available && s.on);
+        let back_active = self
+            .sensors
+            .get(&Source::BackLightStrm)
+            .is_some_and(|s| s.available && s.on);
+
+        if !lid_closed
+            && source == Source::BackLightStrm
+            && self.last_front_lux.is_none()
+            && front_active
+        {
+            let since = *self.front_wait_since.get_or_insert(ns);
+            if ns.saturating_sub(since) < FRONT_STARTUP_GRACE_NS {
+                return None;
+            }
+        }
+
+        let last_front_effective = if !lid_closed || self.last_back_lux.is_none() {
+            self.last_front_lux.map(|lux| {
+                let floor = front_oled_leakage_lux(read_inner_backlight_ratio());
+                (lux - floor).max(0.0)
+            })
+        } else {
+            None
+        };
+
+        let back_dominates_open = !lid_closed
+            && match (last_front_effective, self.last_back_lux) {
+                (Some(f), Some(b)) => open_back_effective_lux(b) > f,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+
+        // Keep a single dominant sensor driving RawLightFilter at any moment so
+        // the non-dominant sensor never re-feeds a stale value (which would
+        // self-confirm a single-frame spike or double-step EMA/up_hold).
+        if self.raw_light.smoothed.is_none() {
+            if !lid_closed {
+                let waiting_for_front = self.last_front_lux.is_none()
+                    && front_active
+                    && self
+                        .front_wait_since
+                        .is_none_or(|since| ns.saturating_sub(since) < FRONT_STARTUP_GRACE_NS);
+                if waiting_for_front {
+                    if source != Source::AmbientLightRaw {
+                        return None;
+                    }
+                } else if back_dominates_open {
+                    if back_active && source != Source::BackLightStrm {
+                        return None;
+                    }
+                } else if (front_active || self.last_front_lux.is_some())
+                    && source != Source::AmbientLightRaw
+                {
+                    return None;
+                }
+            } else if (back_active || self.last_back_lux.is_some())
+                && source != Source::BackLightStrm
+            {
+                return None;
+            }
+        } else if !lid_closed {
+            if back_dominates_open {
+                if source == Source::AmbientLightRaw && (back_active || self.last_back_lux.is_some())
+                {
+                    return None;
+                }
+            } else if source == Source::BackLightStrm
+                && (front_active || last_front_effective.is_some())
+            {
+                return None;
+            }
+        } else if source == Source::AmbientLightRaw && self.last_back_lux.is_some() {
+            return None;
+        }
+
+        let fused_real_lux =
+            fuse_front_back_lux(lid_closed, last_front_effective, self.last_back_lux)?;
+        self.raw_light
+            .feed_lux(fused_real_lux, ns)
+            .map(bixi_stock_lux_to_denial_lux)
+    }
+
     /// Whether the phone has each sensor, from its first source, or for
     /// light from its stand-in.
     fn refresh_has(&mut self) {
+        let prefer_raw = self.prefer_raw_light();
         let available = |source| self.sensors.get(&source).is_some_and(|s| s.available);
         let has = |kind| {
             available(sources(kind)[0])
                 || (kind == Kind::Light
-                    && (available(Source::WiseRgb) || available(Source::Color)))
+                    && (available(Source::WiseRgb)
+                        || available(Source::Color)
+                        || available(Source::BackLightStrm)
+                        || prefer_raw))
         };
         self.props.has_orientation = has(Kind::Orientation);
         self.props.has_light = has(Kind::Light);
@@ -1316,6 +1651,349 @@ impl State {
         self.props.has_pickup = has(Kind::Pickup);
         self.props.has_double_twist = has(Kind::DoubleTwist);
         self.props.has_significant_motion = has(Kind::SignificantMotion);
+    }
+
+    /// Whether the raw TCS3720 light sensor should stand in for
+    /// `ambient_light`. Scoped strictly to Xiaomi TCS3720 so non-Xiaomi phones
+    /// keep their existing light paths unchanged.
+    fn prefer_raw_light(&self) -> bool {
+        if !self.has_front_light() {
+            return false;
+        }
+        let Some(light) = self.sensors.get(&Source::Light) else {
+            return false;
+        };
+        light.attrs.as_ref().is_some_and(is_xiaomi_tcs3720)
+    }
+
+    fn has_back_light(&self) -> bool {
+        self.sensors
+            .get(&Source::BackLightStrm)
+            .is_some_and(|s| s.available)
+    }
+
+    fn has_front_light(&self) -> bool {
+        self.sensors
+            .get(&Source::AmbientLightRaw)
+            .is_some_and(|s| s.available)
+    }
+
+    /// With Xiaomi's back light present, the raw front sensor runs beside it;
+    /// without a back light, raw stands in only for Xiaomi's TCS3720
+    /// `ambient_light`; all other phones keep only their normal light source.
+    fn light_blocked(&self, source: Source) -> bool {
+        match source {
+            Source::BackLightStrm => !self.has_back_light(),
+            Source::Light => self.has_back_light() || self.prefer_raw_light(),
+            Source::AmbientLightRaw => {
+                !(self.has_back_light() && self.has_front_light()) && !self.prefer_raw_light()
+            }
+            _ => false,
+        }
+    }
+
+    /// Requests attributes for queued candidates, keeping at most one in flight.
+    async fn scan_next_back_light(&mut self, core: &Core) {
+        while let Some(uid) = self.back_light_scan.pop_front() {
+            match core.request_attributes(uid).await {
+                Ok(()) => {
+                    self.back_light_scanning = Some(uid);
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("steinerd: back light candidate attributes: {e}");
+                }
+            }
+        }
+        self.back_light_scanning = None;
+    }
+}
+
+/// Scales the rear (cover-screen) sensor's contribution while the clamshell is
+/// unfolded: gentle (0.25x) in near-darkness (`<= 5 lux`) so stray night-light
+/// reflections never jar a dark room, ramping smoothly to 0.75x at 80 lux and
+/// 0.90x from 500 lux upward so backlit rooms, lamps, and shaded outdoor scenes
+/// respond naturally.
+fn open_back_effective_lux(back: f32) -> f32 {
+    if !back.is_finite() || back <= 0.0 {
+        return 0.0;
+    }
+    let scale = if back <= 5.0 {
+        0.25
+    } else if back <= 80.0 {
+        0.25 + (back - 5.0) / 75.0 * 0.50
+    } else if back <= 500.0 {
+        0.75 + (back - 80.0) / 420.0 * 0.15
+    } else {
+        0.90
+    };
+    back * scale
+}
+
+/// Fuses front (inner-screen) and back (cover-screen) lux readings.
+///
+/// - When closed (`lid_closed == true`), the inner screen is hidden inside the
+///   fold so the cover-screen sensor leads directly.
+/// - When open (`lid_closed == false`), takes the stronger of the effective
+///   inner-screen reading and `open_back_effective_lux(back)`: covering the
+///   rear sensor with a finger never dims the inner screen (`b <= f`), while
+///   backlit indoor or outdoor light behind the phone lifts brightness smoothly.
+fn fuse_front_back_lux(
+    lid_closed: bool,
+    front_eff: Option<f32>,
+    back: Option<f32>,
+) -> Option<f32> {
+    if lid_closed {
+        return back.or(front_eff);
+    }
+    match (front_eff, back) {
+        (Some(f), Some(b)) => Some(f.max(open_back_effective_lux(b))),
+        (Some(f), None) => Some(f),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Stock Xiaomi MIX Flip 2 (HyperOS OS4.0.4.0 `mBrightnessLevelsLuxMap` ->
+/// `mBrightnessLevelsNits` -> `mNitsToBacklightSpline`) mapped to the
+/// equivalent lux that produces the same physical nits through Denial's
+/// `LIGHT_LEVELS` and the kernel's quadratic perceptual DBV curve.
+const BIXI_STOCK_LUX_CURVE: &[(f32, f32)] = &[
+    (0.0, 0.32), (1.0, 3.71), (2.0, 7.74), (3.0, 12.32),
+    (4.0, 17.40), (6.0, 29.16), (8.0, 34.65), (10.0, 39.57),
+    (15.0, 54.24), (20.0, 71.54), (25.0, 91.68), (30.0, 118.20),
+    (50.0, 121.49), (100.0, 129.56), (200.0, 143.24), (300.0, 157.38),
+    (500.0, 187.29), (700.0, 225.44), (1000.0, 297.84), (1500.0, 449.91),
+    (2000.0, 640.54), (2500.0, 875.21), (3000.0, 1167.24), (5000.0, 1561.40),
+    (8000.0, 2269.03), (10000.0, 2658.56), (15000.0, 3460.09), (20000.0, 3909.39),
+    (25000.0, 4597.74), (30000.0, 5367.77), (35000.0, 6164.99), (40000.0, 6746.66),
+    (50000.0, 8007.28), (55000.0, 8687.76), (60000.0, 9402.70), (64000.0, 10000.00),
+];
+
+fn bixi_stock_lux_to_denial_lux(real_lux: f32) -> f32 {
+    if !real_lux.is_finite() || real_lux <= BIXI_STOCK_LUX_CURVE[0].0 {
+        return BIXI_STOCK_LUX_CURVE[0].1;
+    }
+    let last = *BIXI_STOCK_LUX_CURVE.last().unwrap();
+    if real_lux >= last.0 {
+        return last.1;
+    }
+    let idx = BIXI_STOCK_LUX_CURVE.partition_point(|&(x, _)| x <= real_lux);
+    let (x0, y0) = BIXI_STOCK_LUX_CURVE[idx - 1];
+    let (x1, y1) = BIXI_STOCK_LUX_CURVE[idx];
+    let t = (real_lux - x0) / (x1 - x0);
+    y0 + t * (y1 - y0)
+}
+
+fn is_xiaomi_tcs3720(attrs: &Attributes) -> bool {
+    attrs
+        .str(attr::VENDOR)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("xiaomi")
+        && attrs.str(attr::NAME).unwrap_or("").contains("TCS3720")
+}
+
+fn is_back_light_strm(attrs: &Attributes) -> bool {
+    attrs
+        .str(attr::VENDOR)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("xiaomi")
+        && attrs
+            .str(attr::NAME)
+            .unwrap_or("")
+            .contains("Back Ambient Light Strm")
+}
+
+/// Converts the rear TCS3720's raw channels, [C, R, G, B], to lux with the
+/// stock `tcs3720_fb_back_platform.als.coefficient` (ver=3).
+fn back_tcs3720_crgb_to_lux(c: f32, r: f32, g: f32, b: f32) -> Option<f32> {
+    if !c.is_finite()
+        || !r.is_finite()
+        || !g.is_finite()
+        || !b.is_finite()
+        || c < 0.0
+        || r < 0.0
+        || g < 0.0
+        || b < 0.0
+    {
+        return None;
+    }
+    let lo_ir = 0.11862 * c - 0.0999386 * r - 0.076289 * g - 0.0967038 * b;
+    let hi_ir = 0.0339346 * c - 0.0253902 * r - 0.0019125 * g - 0.0164973 * b;
+    // Strong infrared light, or a non-positive low-IR estimate, takes the
+    // high-IR curve.
+    let lux = if (c > 0.0 && (c - (r + g + b)).max(0.0) / c > 0.1) || lo_ir <= 0.0 {
+        hi_ir
+    } else {
+        lo_ir
+    };
+    lux.is_finite().then_some(lux.max(0.0))
+}
+
+/// Converts the inner-screen front TCS3720's raw channels, [C, R, G, B], to
+/// lux with the stock `tcs3720_fb_platform.als.coefficient` (ver=4).
+fn front_tcs3720_crgb_to_lux(c: f32, r: f32, g: f32, b: f32) -> Option<f32> {
+    if !c.is_finite()
+        || !r.is_finite()
+        || !g.is_finite()
+        || !b.is_finite()
+        || c < 0.0
+        || r < 0.0
+        || g < 0.0
+        || b < 0.0
+    {
+        return None;
+    }
+    let lo_ir = 0.07463 * c - 0.059065 * r - 0.041076 * g - 0.053525 * b;
+    let hi_ir = 0.030981 * c - 0.023619 * r - 0.007664 * g - 0.004049 * b;
+    let lux = if (c > 0.0 && (c - (r + g + b)).max(0.0) / c > 0.1) || lo_ir <= 0.0 {
+        hi_ir
+    } else {
+        lo_ir
+    };
+    lux.is_finite().then_some(lux.max(0.0))
+}
+
+/// The cover screen's back light reading: `floats[4..8]` always carry the rear
+/// TCS3720's [C, R, G, B] channels (never fall back to `floats[0..4]` when a
+/// dark room produces legitimate near-zero counts), or the Clear channel at
+/// index 4.
+fn back_light_lux(values: &[f32]) -> Option<f32> {
+    if let Some(&[c, r, g, b]) = values.get(4..8) {
+        return back_tcs3720_crgb_to_lux(c, r, g, b);
+    }
+    let clear = *values.get(4)?;
+    let lux = clear * 0.25;
+    (lux.is_finite() && lux >= 0.0).then_some(lux)
+}
+
+/// The inner screen's under-display ambient light reading: on Xiaomi TCS3720
+/// ALSPRX (`ambient_light_raw`), `floats[0..4]` always carry the live
+/// [C, R, G, B] channels regardless of proximity state (while `floats[4..8]`
+/// hold `[1.0, 1.0, 1.0, 1.0]` placeholders when proximity is off). Never fall
+/// back from `0..4` to `4..8` on dark low counts.
+fn front_light_lux(values: &[f32]) -> Option<f32> {
+    if let Some(&[c, r, g, b]) = values.get(0..4) {
+        return front_tcs3720_crgb_to_lux(c, r, g, b);
+    }
+    let clear = *values.first()?;
+    let lux = clear * 0.25;
+    (lux.is_finite() && lux >= 0.0).then_some(lux)
+}
+
+/// First sample above this lux after reset waits for one confirming sample
+/// (publishing `min(first, second)`) so single-frame wake/AGC spikes cannot
+/// blast the screen to full brightness.
+const STARTUP_CONFIRM_THRESHOLD_LUX: f32 = 250.0;
+
+/// Smooths a TCS3720 light reading and publishes only on a noticeable change
+/// after a hold and cooldown, so transient reflections or 5-10 Hz noise never
+/// flicker the backlight.
+///
+/// Filtering is asymmetric: brightening uses a brief 0.5 s hold (0.28 blend,
+/// 0.8 s cooldown, 0.20 hysteresis) to reject single-frame specular spikes,
+/// while dimming uses a 2.0 s hold (0.18 blend, 0.30 hysteresis) so brief hand
+/// occlusion never plunges brightness yet real room darkening settles smoothly.
+#[derive(Default)]
+struct RawLightFilter {
+    smoothed: Option<f32>,
+    startup_sample: Option<f32>,
+    published: f32,
+    published_at: u64,
+    /// When a bright-enough reading first became a brighten candidate, in ns.
+    up_pending_since: Option<u64>,
+    /// When a dark-enough reading first became a dim candidate, in ns.
+    dim_pending_since: Option<u64>,
+}
+
+impl RawLightFilter {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Feeds the raw Clear channel, whose lux is a quarter of its count.
+    #[cfg(test)]
+    fn feed(&mut self, clear: f32, ns: u64) -> Option<f32> {
+        self.feed_lux(clear * 0.25, ns)
+    }
+
+    fn feed_lux(&mut self, lux: f32, ns: u64) -> Option<f32> {
+        if !lux.is_finite() || lux < 0.0 {
+            return None;
+        }
+        let Some(prev) = self.smoothed else {
+            let initial = match self.startup_sample.take() {
+                Some(first) => first.min(lux),
+                None if lux > STARTUP_CONFIRM_THRESHOLD_LUX => {
+                    self.startup_sample = Some(lux);
+                    return None;
+                }
+                None => lux,
+            };
+            self.smoothed = Some(initial);
+            self.published = initial;
+            self.published_at = ns;
+            self.up_pending_since = None;
+            self.dim_pending_since = None;
+            return Some(initial);
+        };
+
+        // Upward: responsive brightening with a 0.5 s confirmation hold to
+        // reject momentary reflections or sensor spikes.
+        if lux >= self.published {
+            self.dim_pending_since = None;
+            let alpha_up = 0.28;
+            let up_hold = 500_000_000;
+            let cooldown_up = 800_000_000;
+            let delta_up = 0.20;
+            let smoothed = prev * (1.0 - alpha_up) + lux * alpha_up;
+            self.smoothed = Some(smoothed);
+            let delta = ((smoothed + 1.0).ln() - (self.published + 1.0).ln()).abs();
+            if smoothed >= self.published && delta >= delta_up {
+                let pending = *self.up_pending_since.get_or_insert(ns);
+                if ns.saturating_sub(pending) >= up_hold
+                    && ns.saturating_sub(self.published_at) >= cooldown_up
+                {
+                    self.published = smoothed;
+                    self.published_at = ns;
+                    self.up_pending_since = None;
+                    return Some(smoothed);
+                }
+            } else {
+                self.up_pending_since = None;
+            }
+            return None;
+        }
+
+        // Downward: gentle smoothing and a 2 s hold so brief hand occlusion
+        // cannot dim the screen while real darkening settles promptly.
+        self.up_pending_since = None;
+        let alpha_down = 0.18;
+        let delta_down = 0.30;
+        let dim_hold = 2_000_000_000;
+        let dim_gap = 1_500_000_000;
+        let smoothed = prev * (1.0 - alpha_down) + lux * alpha_down;
+        self.smoothed = Some(smoothed);
+        let delta = ((smoothed + 1.0).ln() - (self.published + 1.0).ln()).abs();
+        if smoothed < self.published && delta >= delta_down {
+            let pending = *self.dim_pending_since.get_or_insert(ns);
+            if ns.saturating_sub(pending) >= dim_hold
+                && ns.saturating_sub(self.published_at) >= dim_gap
+            {
+                // One downward publish drops at most 40 % of what was
+                // published: a real dark room fades down in gentle steps.
+                let published = smoothed.max(self.published * 0.60);
+                self.published = published;
+                self.published_at = ns;
+                self.dim_pending_since = None;
+                return Some(published);
+            }
+        } else {
+            self.dim_pending_since = None;
+        }
+        None
     }
 }
 
@@ -1433,5 +2111,744 @@ mod tests {
         state.command(Command::Gone(":1.3".into()));
         assert_eq!(state.replies.len(), 1);
         drop(waiting);
+    }
+
+    #[test]
+    fn raw_light_filter_smooths_and_debounces() {
+        use super::RawLightFilter;
+
+        const S: u64 = 1_000_000_000;
+        let mut f = RawLightFilter::default();
+        assert_eq!(f.feed(-1.0, 0), None);
+        assert_eq!(f.feed(f32::NAN, 0), None);
+        assert_eq!(f.feed(f32::INFINITY, 0), None);
+        assert_eq!(f.feed(800.0, 0), Some(200.0));
+        // Small noise around 200 lux stays suppressed.
+        for i in 0..5 {
+            let clear = if i % 2 == 0 { 820.0 } else { 780.0 };
+            assert_eq!(f.feed(clear, S + (i as u64 + 1) * S), None);
+        }
+
+        // Brightening: a single spike is rejected; past the 0.5 s hold and
+        // 0.8 s cooldown a sustained bright reading publishes.
+        let mut bright = RawLightFilter::default();
+        assert_eq!(bright.feed(800.0, 0), Some(200.0));
+        assert_eq!(bright.feed(8000.0, 300_000_000), None);
+        assert_eq!(bright.feed(8000.0, 800_000_000 - 1), None);
+        let published = bright
+            .feed(8000.0, 800_000_000)
+            .expect("brightens after 0.5 s hold and 0.8 s cooldown");
+        assert!(published > 200.0);
+
+        // Reset makes the next valid sample publish immediately.
+        f.reset();
+        assert_eq!(f.feed(-1.0, 10 * S), None);
+        assert_eq!(f.feed(800.0, 10 * S + 1), Some(200.0));
+    }
+
+    #[test]
+    fn raw_light_filter_feed_lux_takes_lux_directly() {
+        use super::RawLightFilter;
+
+        let mut f = RawLightFilter::default();
+        assert_eq!(f.feed_lux(-0.1, 0), None);
+        assert_eq!(f.feed_lux(f32::NAN, 0), None);
+        assert_eq!(f.feed_lux(f32::INFINITY, 0), None);
+        assert_eq!(f.feed_lux(17.9, 0), Some(17.9));
+
+        let mut clear = RawLightFilter::default();
+        let mut lux = RawLightFilter::default();
+        assert_eq!(clear.feed(800.0, 0), lux.feed_lux(200.0, 0));
+
+        // EMA is 0.72 * prev + 0.28 * lux; brightening needs both a 0.5 s
+        // confirmation hold and the 0.8 s cooldown.
+        let mut ema = RawLightFilter::default();
+        assert_eq!(ema.feed_lux(100.0, 0), Some(100.0));
+        assert_eq!(ema.feed_lux(1000.0, 300_000_000), None); // smoothed = 352.0
+        let smoothed = ema.feed_lux(1000.0, 800_000_000).unwrap(); // smoothed = 533.44
+        assert!((smoothed - 533.44).abs() < 0.01, "{smoothed}");
+
+        // Single spike after cooldown still waits out the 0.5 s hold.
+        let mut spike = RawLightFilter::default();
+        assert_eq!(spike.feed_lux(100.0, 0), Some(100.0));
+        assert_eq!(spike.feed_lux(1000.0, 1_000_000_000), None);
+        assert_eq!(spike.feed_lux(1000.0, 1_499_999_999), None);
+        assert!(spike.feed_lux(1000.0, 1_500_000_000).is_some());
+    }
+
+    #[test]
+    fn back_light_short_occlusion_does_not_dim() {
+        use super::RawLightFilter;
+
+        const MS: u64 = 1_000_000;
+        let mut f = RawLightFilter::default();
+        assert_eq!(f.feed_lux(100.0, 0), Some(100.0));
+
+        // A hand covers the light sensor: 0 lux for 1.5 s (under the 2 s hold).
+        for i in 1..=15 {
+            assert_eq!(f.feed_lux(0.0, i * 100 * MS), None, "dimmed at {i}");
+        }
+        assert!(f.dim_pending_since.is_some());
+        // The hand leaves before the 2 s hold: no dim is published.
+        for i in 16..=40 {
+            assert_eq!(f.feed_lux(100.0, i * 100 * MS), None, "dimmed at {i}");
+        }
+        assert!(f.dim_pending_since.is_none());
+        assert_eq!(f.published, 100.0);
+    }
+
+    #[test]
+    fn back_light_sustained_dark_dims_in_slow_steps() {
+        use super::RawLightFilter;
+
+        const MS: u64 = 1_000_000;
+        let mut f = RawLightFilter::default();
+        assert_eq!(f.feed_lux(100.0, 0), Some(100.0));
+
+        let mut published = Vec::new();
+        for i in 1..=150 {
+            if let Some(lux) = f.feed_lux(0.0, i * 100 * MS) {
+                published.push((i * 100, lux));
+            }
+        }
+        assert!(published.len() >= 4, "{published:?}");
+
+        let (first_at, first) = published[0];
+        assert!(first_at >= 2_000, "{first_at} ms");
+        assert!((first - 60.0).abs() < 0.01, "{first}");
+
+        let mut last = 100.0_f32;
+        for &(_, lux) in &published {
+            assert!(lux >= last * 0.60 - 0.01, "{lux} from {last}");
+            assert!(lux < last, "{lux} from {last}");
+            last = lux;
+        }
+        assert!(last < 20.0, "{last}");
+    }
+
+    #[test]
+    fn back_light_brightens_after_half_second_hold() {
+        use super::RawLightFilter;
+
+        const MS: u64 = 1_000_000;
+        let mut f = RawLightFilter::default();
+        assert_eq!(f.feed_lux(10.0, 0), Some(10.0));
+        assert_eq!(f.feed_lux(10.0, 1_000 * MS), None);
+
+        let bright_at = 2_000 * MS;
+        assert_eq!(f.feed_lux(1000.0, bright_at), None);
+        assert_eq!(f.feed_lux(1000.0, bright_at + 450 * MS), None);
+        let first = f
+            .feed_lux(1000.0, bright_at + 500 * MS)
+            .expect("brightens after 500 ms hold");
+        assert!((first - 630.48).abs() < 0.05, "{first}");
+
+        let mut last = first;
+        let mut i = 1;
+        while last < 900.0 && i <= 40 {
+            if let Some(next) = f.feed_lux(1000.0, bright_at + (500 + i * 50) * MS) {
+                last = next;
+            }
+            i += 1;
+        }
+        assert!(last > 900.0, "{last}");
+        assert!(i * 50 <= 1_500, "{} ms", i * 50);
+    }
+
+    #[test]
+    fn back_tcs3720_crgb_formula_and_invalid_frames() {
+        use super::back_tcs3720_crgb_to_lux;
+
+        let indoor = back_tcs3720_crgb_to_lux(694.25, 333.0, 232.25, 139.0).unwrap();
+        assert!((indoor - 17.9).abs() < 0.05, "{indoor}");
+        let strong = back_tcs3720_crgb_to_lux(1000.0, 100.0, 100.0, 100.0).unwrap();
+        assert!((strong - 29.55).abs() < 0.05, "{strong}");
+        let hi_ir = back_tcs3720_crgb_to_lux(300.0, 400.0, 0.0, 0.0).unwrap();
+        assert!((hi_ir - 0.0243).abs() < 0.001, "{hi_ir}");
+        assert_eq!(back_tcs3720_crgb_to_lux(0.0, 100.0, 0.0, 0.0), Some(0.0));
+        assert_eq!(back_tcs3720_crgb_to_lux(-1.0, 0.0, 0.0, 0.0), None);
+        assert_eq!(back_tcs3720_crgb_to_lux(f32::NAN, 1.0, 1.0, 1.0), None);
+        assert_eq!(back_tcs3720_crgb_to_lux(1.0, f32::INFINITY, 1.0, 1.0), None);
+        assert_eq!(back_tcs3720_crgb_to_lux(1.0, 1.0, f32::NAN, 1.0), None);
+        assert_eq!(
+            back_tcs3720_crgb_to_lux(1.0, 1.0, 1.0, f32::NEG_INFINITY),
+            None
+        );
+    }
+
+    #[test]
+    fn prefer_raw_light_strictly_scoped_to_xiaomi_tcs3720() {
+        use super::{Attributes, Sensor, Source, State};
+        use crate::ssc::{AttrValue, attr};
+
+        let light_attrs = |vendor: &str, name: &str| {
+            Attributes(vec![
+                (attr::VENDOR, vec![AttrValue::Str(vendor.to_owned())]),
+                (attr::NAME, vec![AttrValue::Str(name.to_owned())]),
+            ])
+        };
+        let mut state = State::default();
+        state.sensors.insert(
+            Source::AmbientLightRaw,
+            Sensor {
+                available: false,
+                ..Sensor::default()
+            },
+        );
+        assert!(!state.prefer_raw_light());
+        state
+            .sensors
+            .get_mut(&Source::AmbientLightRaw)
+            .unwrap()
+            .available = true;
+        assert!(!state.prefer_raw_light());
+        // Missing ambient_light on a non-Xiaomi phone stays false so
+        // Source::WiseRgb / Source::Color and non-TCS3720 phones are untouched.
+        state.sensors.insert(
+            Source::Light,
+            Sensor {
+                looked_up: true,
+                available: false,
+                ..Sensor::default()
+            },
+        );
+        assert!(!state.prefer_raw_light());
+        // Xiaomi TCS3720 (vendor case-insensitive) -> true.
+        state.sensors.insert(
+            Source::Light,
+            Sensor {
+                looked_up: true,
+                available: true,
+                attrs: Some(light_attrs("Xiaomi", "TCS3720ALSPRX")),
+                ..Sensor::default()
+            },
+        );
+        assert!(state.prefer_raw_light());
+        // Other vendor with same name -> false.
+        state.sensors.get_mut(&Source::Light).unwrap().attrs =
+            Some(light_attrs("ams", "TCS3720"));
+        assert!(!state.prefer_raw_light());
+        // Xiaomi but different sensor -> false.
+        state.sensors.get_mut(&Source::Light).unwrap().attrs =
+            Some(light_attrs("xiaomi", "TCS3701"));
+        assert!(!state.prefer_raw_light());
+
+        // Single-sensor Xiaomi TCS3720 without BackLightStrm returns raw
+        // filtered lux directly without applying bixi's dual-ALS curve.
+        state.sensors.get_mut(&Source::Light).unwrap().attrs =
+            Some(light_attrs("xiaomi", "TCS3720ALSPRX"));
+        state.last_front_lux = Some(100.0);
+        assert_eq!(state.feed_fused_light(Source::AmbientLightRaw, 0), Some(100.0));
+    }
+
+    #[test]
+    fn back_light_priority_and_gating() {
+        use super::{Attributes, Kind, Sensor, Source, State, Uid};
+        use crate::ssc::{AttrValue, attr};
+
+        let attrs = |vendor: &str, name: &str| {
+            Attributes(vec![
+                (attr::VENDOR, vec![AttrValue::Str(vendor.to_owned())]),
+                (attr::NAME, vec![AttrValue::Str(name.to_owned())]),
+            ])
+        };
+        let mut state = State::default();
+        state.claims.entry(Kind::Light).or_default().insert("who".into());
+        state.sensors.insert(
+            Source::Light,
+            Sensor {
+                uid: Some(Uid { low: 1, high: 0 }),
+                looked_up: true,
+                available: true,
+                attrs: Some(attrs("xiaomi", "TCS3720ALSPRX")),
+                ..Sensor::default()
+            },
+        );
+        state.sensors.insert(
+            Source::AmbientLightRaw,
+            Sensor {
+                uid: Some(Uid { low: 2, high: 0 }),
+                available: true,
+                ..Sensor::default()
+            },
+        );
+        assert!(state.light_blocked(Source::Light));
+        assert!(!state.light_blocked(Source::AmbientLightRaw));
+
+        state.sensors.insert(
+            Source::BackLightStrm,
+            Sensor {
+                uid: Some(Uid { low: 3, high: 0 }),
+                available: true,
+                ..Sensor::default()
+            },
+        );
+        assert!(!state.light_blocked(Source::BackLightStrm));
+        assert!(state.light_blocked(Source::Light));
+        assert!(!state.light_blocked(Source::AmbientLightRaw));
+
+        state.sensors.get_mut(&Source::AmbientLightRaw).unwrap().available = false;
+        assert!(state.light_blocked(Source::AmbientLightRaw));
+        state.sensors.get_mut(&Source::AmbientLightRaw).unwrap().available = true;
+
+        state.sensors.get_mut(&Source::BackLightStrm).unwrap().available = false;
+        assert!(state.light_blocked(Source::BackLightStrm));
+        assert!(!state.light_blocked(Source::AmbientLightRaw));
+    }
+
+    #[test]
+    fn front_light_brightens_when_back_is_covered() {
+        use super::{
+            FRONT_OLED_LEAKAGE_FALLBACK_LUX, Sensor, Source, State, bixi_stock_lux_to_denial_lux,
+        };
+
+        const MS: u64 = 1_000_000;
+        let mut state = State::default();
+        state.sensors.insert(
+            Source::BackLightStrm,
+            Sensor {
+                available: true,
+                on: true,
+                ..Sensor::default()
+            },
+        );
+        state.last_back_lux = Some(0.0);
+        state.last_front_lux = Some(FRONT_OLED_LEAKAGE_FALLBACK_LUX);
+        assert_eq!(
+            state.feed_fused_light(Source::AmbientLightRaw, 0),
+            Some(bixi_stock_lux_to_denial_lux(0.0))
+        );
+
+        // Single-frame specular spike (under 500 ms) is rejected, and
+        // interleaved dark rear samples must NOT re-feed the stale front spike.
+        state.last_front_lux = Some(500.0);
+        let bright_at = 1_000 * MS;
+        assert_eq!(state.feed_fused_light(Source::AmbientLightRaw, bright_at), None);
+        assert_eq!(state.feed_fused_light(Source::BackLightStrm, bright_at + 600 * MS), None);
+        assert_eq!(state.feed_fused_light(Source::AmbientLightRaw, bright_at + 300 * MS), None);
+
+        let first = state
+            .feed_fused_light(Source::AmbientLightRaw, bright_at + 500 * MS)
+            .expect("brightens after 500 ms hold");
+        assert!(first > bixi_stock_lux_to_denial_lux(100.0), "{first}");
+
+        let mut last = first;
+        let target = bixi_stock_lux_to_denial_lux(400.0);
+        for step in 1..=30 {
+            if let Some(next) =
+                state.feed_fused_light(Source::AmbientLightRaw, bright_at + (500 + step * 100) * MS)
+            {
+                last = next;
+            }
+        }
+        assert!(last >= target, "{last} < {target}");
+    }
+
+    #[test]
+    fn front_oled_leakage_scales_with_backlight_and_never_deadlocks_on_table() {
+        use super::{
+            FRONT_OLED_LEAKAGE_FALLBACK_LUX, Sensor, Source, State, bixi_stock_lux_to_denial_lux,
+            front_oled_leakage_lux, parse_backlight_ratio,
+        };
+
+        assert_eq!(parse_backlight_ratio("8688\n", "16383\n"), Some(8688.0 / 16383.0));
+        assert_eq!(parse_backlight_ratio("20000", "16383"), Some(1.0));
+        assert_eq!(parse_backlight_ratio("-5", "16383"), Some(0.0));
+        assert_eq!(parse_backlight_ratio("100", "0"), None);
+        assert_eq!(parse_backlight_ratio("bad", "16383"), None);
+
+        let min_leak = front_oled_leakage_lux(Some(1627.0 / 16383.0));
+        assert!(min_leak < 3.0 && min_leak > 2.0, "{min_leak}");
+        let mid_leak = front_oled_leakage_lux(Some(8688.0 / 16383.0));
+        assert!(mid_leak > 18.5 && mid_leak < 21.0, "{mid_leak}");
+        let max_leak = front_oled_leakage_lux(Some(1.0));
+        assert!((max_leak - 64.0).abs() < 0.01, "{max_leak}");
+        assert_eq!(front_oled_leakage_lux(None), FRONT_OLED_LEAKAGE_FALLBACK_LUX);
+
+        const MS: u64 = 1_000_000;
+        let mut state = State::default();
+        state.sensors.insert(
+            Source::BackLightStrm,
+            Sensor {
+                available: true,
+                on: true,
+                ..Sensor::default()
+            },
+        );
+        state.last_back_lux = Some(0.0);
+        state.last_front_lux = Some(FRONT_OLED_LEAKAGE_FALLBACK_LUX);
+        assert_eq!(
+            state.feed_fused_light(Source::AmbientLightRaw, 0),
+            Some(bixi_stock_lux_to_denial_lux(0.0))
+        );
+        for i in 1..=100 {
+            assert_eq!(
+                state.feed_fused_light(Source::AmbientLightRaw, i * 100 * MS),
+                None,
+                "at {i}"
+            );
+            assert_eq!(state.raw_light.published, 0.0);
+        }
+
+        let mut desk = State::default();
+        desk.sensors.insert(
+            Source::BackLightStrm,
+            Sensor {
+                available: true,
+                on: true,
+                ..Sensor::default()
+            },
+        );
+        desk.last_back_lux = Some(0.0);
+        desk.last_front_lux = Some(35.0);
+        let desk_lux = desk.feed_fused_light(Source::AmbientLightRaw, 0).unwrap();
+        assert!(desk_lux > 80.0, "desk_lux={desk_lux}");
+    }
+
+    #[test]
+    fn dual_als_fusion_scales_outer_sensor_when_open_and_prefers_it_when_closed() {
+        use super::{
+            FRONT_OLED_LEAKAGE_FALLBACK_LUX, Sensor, Source, State,
+            bixi_stock_lux_to_denial_lux, fuse_front_back_lux, open_back_effective_lux,
+        };
+
+        // Near-darkness keeps the rear sensor gentle (0.25x <= 5 lux) so stray
+        // room reflections do not lift dark-room brightness.
+        assert!((open_back_effective_lux(0.0) - 0.0).abs() < 0.001);
+        assert!((open_back_effective_lux(4.0) - 1.0).abs() < 0.001);
+        assert!((open_back_effective_lux(80.0) - 60.0).abs() < 0.01);
+        assert!((open_back_effective_lux(500.0) - 450.0).abs() < 0.01);
+        assert!((open_back_effective_lux(20_000.0) - 18_000.0).abs() < 0.1);
+        assert_eq!(open_back_effective_lux(-5.0), 0.0);
+        assert_eq!(open_back_effective_lux(f32::NAN), 0.0);
+
+        // Covering the rear sensor (b <= f) never dims the inner screen.
+        assert_eq!(fuse_front_back_lux(false, Some(50.0), Some(0.0)), Some(50.0));
+        assert_eq!(fuse_front_back_lux(false, Some(120.0), Some(80.0)), Some(120.0));
+
+        // Backlit rooms, lamps, and shaded outdoor scenes engage the rear
+        // sensor smoothly even when the front sensor is in shadow (<= 25 lux).
+        let lamp = fuse_front_back_lux(false, Some(5.0), Some(300.0)).unwrap();
+        assert!(lamp > 240.0 && lamp < 260.0, "{lamp}");
+        let bright_back = fuse_front_back_lux(false, Some(0.0), Some(5_000.0)).unwrap();
+        assert!((bright_back - 4_500.0).abs() < 1.0, "{bright_back}");
+        let sun = fuse_front_back_lux(false, Some(500.0), Some(20_000.0)).unwrap();
+        assert!((sun - 18_000.0).abs() < 1.0, "{sun}");
+
+        // Closed: rear cover sensor leads directly without scaling.
+        assert_eq!(fuse_front_back_lux(true, Some(0.0), Some(420.0)), Some(420.0));
+
+        assert!((bixi_stock_lux_to_denial_lux(0.0) - 0.32).abs() < 0.01);
+        assert!((bixi_stock_lux_to_denial_lux(100.0) - 129.56).abs() < 0.01);
+        assert!((bixi_stock_lux_to_denial_lux(64_000.0) - 10_000.0).abs() < 0.01);
+        assert_eq!(bixi_stock_lux_to_denial_lux(100_000.0), 10_000.0);
+
+        // End-to-end unfolded rear-lamp test: shining a lamp on the rear sensor
+        // while the inner screen sits in dim light brightens after the 500 ms
+        // hold, yet interleaved front frames cannot prematurely confirm a
+        // single-frame rear specular glitch, and removing the lamp dims back.
+        const MS: u64 = 1_000_000;
+        let mut state = State::default();
+        for source in [Source::AmbientLightRaw, Source::BackLightStrm] {
+            state.sensors.insert(
+                source,
+                Sensor {
+                    available: true,
+                    on: true,
+                    ..Sensor::default()
+                },
+            );
+        }
+        state.last_front_lux = Some(FRONT_OLED_LEAKAGE_FALLBACK_LUX + 5.0);
+        state.last_back_lux = Some(2.0);
+        let base = state
+            .feed_fused_light(Source::AmbientLightRaw, 0)
+            .expect("initial dim reading");
+        assert!((base - bixi_stock_lux_to_denial_lux(5.0)).abs() < 0.1, "{base}");
+
+        // Rear lamp turns on (1000 lux -> 900 eff). First frame starts 500 ms hold;
+        // interleaved front samples must NOT advance or confirm it early.
+        state.last_back_lux = Some(1_000.0);
+        assert_eq!(state.feed_fused_light(Source::BackLightStrm, 1_000 * MS), None);
+        assert_eq!(state.feed_fused_light(Source::AmbientLightRaw, 1_600 * MS), None);
+        assert_eq!(state.feed_fused_light(Source::AmbientLightRaw, 1_900 * MS), None);
+
+        // Second rear sample at 2.0 s confirms and brightens clearly.
+        let lifted = state
+            .feed_fused_light(Source::BackLightStrm, 2_000 * MS)
+            .expect("rear lamp brightens unfolded screen");
+        assert!(lifted > base + 50.0, "lifted={lifted} base={base}");
+
+        // Rear lamp removed: front takes back control and dims after 2.0 s hold.
+        state.last_back_lux = Some(2.0);
+        assert_eq!(state.feed_fused_light(Source::BackLightStrm, 3_000 * MS), None);
+        let mut dimmed = None;
+        for step in 0..=15 {
+            if let Some(v) =
+                state.feed_fused_light(Source::AmbientLightRaw, (3_200 + step * 300) * MS)
+            {
+                dimmed = Some(v);
+                break;
+            }
+        }
+        assert!(dimmed.is_some_and(|v| v < lifted), "dimmed={dimmed:?} lifted={lifted}");
+
+        // Cold-start single-frame rear spike while unfolded must NOT be
+        // confirmed by front samples before the rear sensor sends its own
+        // second frame.
+        let mut rear_spike = State::default();
+        for source in [Source::AmbientLightRaw, Source::BackLightStrm] {
+            rear_spike.sensors.insert(
+                source,
+                Sensor {
+                    available: true,
+                    on: true,
+                    ..Sensor::default()
+                },
+            );
+        }
+        rear_spike.last_back_lux = Some(50_000.0);
+        assert_eq!(rear_spike.feed_fused_light(Source::BackLightStrm, 0), None);
+        rear_spike.last_front_lux = Some(FRONT_OLED_LEAKAGE_FALLBACK_LUX + 5.0);
+        assert_eq!(rear_spike.feed_fused_light(Source::AmbientLightRaw, 200 * MS), None);
+        assert_eq!(rear_spike.feed_fused_light(Source::AmbientLightRaw, 500 * MS), None);
+        rear_spike.last_back_lux = Some(0.0);
+        assert_eq!(rear_spike.feed_fused_light(Source::BackLightStrm, 1_000 * MS), None);
+        let clean = rear_spike
+            .feed_fused_light(Source::AmbientLightRaw, 1_300 * MS)
+            .expect("front publishes cleanly once rear spike clears");
+        assert!((clean - bixi_stock_lux_to_denial_lux(5.0)).abs() < 0.1, "{clean}");
+    }
+
+    #[test]
+    fn front_and_back_dark_readings_never_fall_back_to_other_channels() {
+        use super::{
+            Command, RawLightFilter, Sensor, Source, State, back_light_lux,
+            back_tcs3720_crgb_to_lux, bixi_stock_lux_to_denial_lux, front_light_lux,
+            front_tcs3720_crgb_to_lux,
+        };
+
+        const MS: u64 = 1_000_000;
+
+        let prox_off = [
+            8249.75f32, 3657.75, 3227.75, 1548.5, 1.0, 1.0, 1.0, 1.0,
+            11.0, 11.0, 11.0, 11.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        let lux_off = front_light_lux(&prox_off).unwrap();
+        assert!((lux_off - 184.17).abs() < 0.2, "{lux_off}");
+
+        let prox_on = [
+            8052.25f32, 3545.75, 3177.75, 1527.75, 8052.25, 3545.75, 3177.75, 1527.75,
+        ];
+        let lux_on = front_light_lux(&prox_on).unwrap();
+        assert!((lux_on - 179.2).abs() < 1.0, "{lux_on}");
+
+        assert_eq!(front_tcs3720_crgb_to_lux(100.0, -1.0, 0.0, 0.0), None);
+        assert_eq!(front_tcs3720_crgb_to_lux(100.0, 0.0, -1.0, 0.0), None);
+        assert_eq!(back_tcs3720_crgb_to_lux(100.0, 0.0, 0.0, -1.0), None);
+
+        let front_dark = [0.5f32, 0.25, 0.25, 0.0, 99_999.0, 100.0, 100.0, 100.0];
+        assert!(front_light_lux(&front_dark).unwrap() < 0.1);
+        let front_zero = [0.0f32, 0.0, 0.0, 0.0, 99_999.0, 100.0, 100.0, 100.0];
+        assert_eq!(front_light_lux(&front_zero), Some(0.0));
+
+        let back_dark_zero = [99_999.0f32, 100.0, 100.0, 100.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(back_light_lux(&back_dark_zero), Some(0.0));
+        let back_dark_low = [35_000.0f32, 500.0, 500.0, 500.0, 0.5, 0.25, 0.25, 0.0];
+        assert!(back_light_lux(&back_dark_low).unwrap() < 0.1);
+
+        assert_eq!(front_light_lux(&[800.0]), Some(200.0));
+        assert_eq!(front_light_lux(&[]), None);
+        assert_eq!(front_light_lux(&[f32::NAN]), None);
+
+        let mut wait_front = State::default();
+        wait_front.sensors.insert(
+            Source::AmbientLightRaw,
+            Sensor {
+                available: true,
+                on: true,
+                ..Sensor::default()
+            },
+        );
+        wait_front.sensors.insert(
+            Source::BackLightStrm,
+            Sensor {
+                available: true,
+                on: true,
+                ..Sensor::default()
+            },
+        );
+        wait_front.last_back_lux = Some(50.0);
+        assert_eq!(
+            wait_front.feed_fused_light_with_lid(Source::BackLightStrm, false, 0),
+            None
+        );
+        assert_eq!(
+            wait_front.feed_fused_light_with_lid(Source::BackLightStrm, false, 1_500 * MS),
+            None
+        );
+        assert_eq!(
+            wait_front.feed_fused_light_with_lid(Source::BackLightStrm, false, 2_000 * MS),
+            Some(bixi_stock_lux_to_denial_lux(50.0))
+        );
+
+        let mut open_spike = State::default();
+        open_spike.sensors.insert(
+            Source::AmbientLightRaw,
+            Sensor {
+                available: true,
+                on: true,
+                ..Sensor::default()
+            },
+        );
+        open_spike.sensors.insert(
+            Source::BackLightStrm,
+            Sensor {
+                available: true,
+                on: true,
+                ..Sensor::default()
+            },
+        );
+        open_spike.last_front_lux = Some(50_000.0);
+        assert_eq!(
+            open_spike.feed_fused_light_with_lid(Source::AmbientLightRaw, false, 100 * MS),
+            None
+        );
+        open_spike.last_back_lux = Some(0.0);
+        assert_eq!(
+            open_spike.feed_fused_light_with_lid(Source::BackLightStrm, false, 150 * MS),
+            None
+        );
+        open_spike.last_front_lux = Some(12.0);
+        let settled = open_spike
+            .feed_fused_light_with_lid(Source::AmbientLightRaw, false, 600 * MS)
+            .expect("second front sample confirms low lux");
+        assert!(settled < 20.0, "settled={settled}");
+
+        let mut closed_spike = State::default();
+        closed_spike.sensors.insert(
+            Source::AmbientLightRaw,
+            Sensor {
+                available: true,
+                on: true,
+                ..Sensor::default()
+            },
+        );
+        closed_spike.sensors.insert(
+            Source::BackLightStrm,
+            Sensor {
+                available: true,
+                on: true,
+                ..Sensor::default()
+            },
+        );
+        closed_spike.command(Command::LidClosed(true));
+        closed_spike.last_back_lux = Some(50_000.0);
+        assert_eq!(
+            closed_spike.feed_fused_light_with_lid(Source::BackLightStrm, true, 100 * MS),
+            None
+        );
+        closed_spike.last_front_lux = Some(0.0);
+        assert_eq!(
+            closed_spike.feed_fused_light_with_lid(Source::AmbientLightRaw, true, 150 * MS),
+            None
+        );
+        closed_spike.last_back_lux = Some(2.0);
+        let closed_settled = closed_spike
+            .feed_fused_light_with_lid(Source::BackLightStrm, true, 600 * MS)
+            .expect("second rear sample confirms low lux");
+        assert!(closed_settled < 20.0, "closed_settled={closed_settled}");
+
+        // Lid transition fully resets filter state and stale sensor caches
+        // while keeping >250 lux two-frame spike protection active.
+        closed_spike.command(Command::LidClosed(false));
+        assert!(closed_spike.raw_light.smoothed.is_none());
+        assert!(closed_spike.raw_light.startup_sample.is_none());
+        assert!(closed_spike.last_front_lux.is_none());
+        assert!(closed_spike.last_back_lux.is_none());
+        assert!(closed_spike.front_wait_since.is_none());
+
+        closed_spike.last_front_lux = Some(1_000.0);
+        assert_eq!(
+            closed_spike.feed_fused_light(Source::AmbientLightRaw, 1_000 * MS),
+            None
+        );
+        closed_spike.last_front_lux = Some(20.0);
+        let after_flip = closed_spike
+            .feed_fused_light(Source::AmbientLightRaw, 1_200 * MS)
+            .expect("post-flip reading confirmed");
+        assert!(after_flip < 50.0, "after_flip={after_flip}");
+
+        let mut spike = RawLightFilter::default();
+        assert_eq!(spike.feed_lux(50_000.0, 0), None);
+        assert_eq!(spike.feed_lux(2.0, 200 * MS), Some(2.0));
+
+        let mut sun_wake = RawLightFilter::default();
+        assert_eq!(sun_wake.feed_lux(20_000.0, 0), None);
+        assert_eq!(sun_wake.feed_lux(18_000.0, 200 * MS), Some(18_000.0));
+    }
+
+    #[test]
+    fn lid_transition_clears_stale_caches_and_ignores_repeats() {
+        use super::{
+            Command, FRONT_OLED_LEAKAGE_FALLBACK_LUX, Sensor, Source, State,
+            bixi_stock_lux_to_denial_lux,
+        };
+
+        const MS: u64 = 1_000_000;
+        let mut state = State::default();
+        for source in [Source::AmbientLightRaw, Source::BackLightStrm] {
+            state.sensors.insert(
+                source,
+                Sensor {
+                    available: true,
+                    on: true,
+                    ..Sensor::default()
+                },
+            );
+        }
+
+        // (a) Outdoors closed (20,000 lux on rear sensor) -> walk indoors and
+        // unfold -> first indoor front reading (50 lux) must NOT blend with the
+        // stale 20,000 lux rear reading.
+        state.command(Command::LidClosed(true));
+        state.last_back_lux = Some(20_000.0);
+        assert_eq!(state.feed_fused_light(Source::BackLightStrm, 0), None);
+        assert!(state.feed_fused_light(Source::BackLightStrm, 200 * MS).is_some());
+
+        state.command(Command::LidClosed(false));
+        assert_eq!(state.last_back_lux, None);
+        assert_eq!(state.last_front_lux, None);
+        assert!(state.raw_light.smoothed.is_none());
+        assert!(state.front_wait_since.is_none());
+
+        state.last_front_lux = Some(50.0);
+        let indoor_front_eff = (50.0 - FRONT_OLED_LEAKAGE_FALLBACK_LUX).max(0.0);
+        let indoor_out = state
+            .feed_fused_light(Source::AmbientLightRaw, 500 * MS)
+            .expect("indoor front sample publishes immediately after unfold");
+        assert!(
+            (indoor_out - bixi_stock_lux_to_denial_lux(indoor_front_eff)).abs() < 0.01,
+            "indoor_out={indoor_out}"
+        );
+
+        // (b) Repeating the same lid state must NOT clear caches or filter.
+        state.command(Command::LidClosed(false));
+        assert_eq!(state.last_front_lux, Some(50.0));
+        assert_eq!(state.raw_light.smoothed, Some(indoor_front_eff));
+        assert_eq!(state.raw_light.published, indoor_front_eff);
+
+        // (c) Reverse direction: unfolding in bright sun then closing clears
+        // both caches so a subsequent dim rear reading stays clean.
+        state.last_front_lux = Some(20_000.0);
+        state.command(Command::LidClosed(true));
+        assert_eq!(state.last_front_lux, None);
+        assert_eq!(state.last_back_lux, None);
+        assert!(state.raw_light.smoothed.is_none());
+        state.last_back_lux = Some(15.0);
+        assert_eq!(
+            state.feed_fused_light(Source::BackLightStrm, 1_000 * MS),
+            Some(bixi_stock_lux_to_denial_lux(15.0))
+        );
     }
 }
