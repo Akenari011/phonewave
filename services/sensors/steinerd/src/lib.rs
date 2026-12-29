@@ -7,6 +7,7 @@ pub mod frame;
 pub mod fusion;
 pub mod iio;
 pub mod lid;
+pub mod light;
 pub mod magcal;
 pub mod orientation;
 pub mod pb;
